@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
+import asyncio
 from typing import AsyncIterator, Protocol
 
 from backend.config import IntelligenceConfig
@@ -100,6 +101,88 @@ class GeminiLLM:
             raise LLMError("cannot reach Gemini (network/timeout)") from exc
 
 
+class HedgedLLM:
+    """Wraps an LLM to cut its slow tail and survive one-off errors.
+
+    * If the first text has not arrived after `hedge_after_ms`, the same request is sent a second
+      time and whichever stream produces text first is used; the other is cancelled.
+    * If an attempt fails before producing any text (e.g. 503 "high demand"), the second attempt
+      starts immediately instead (a retry).
+    Only the winning stream is ever yielded, so the answer is never mixed.
+    """
+
+    def __init__(self, inner: LLM, hedge_after_ms: int) -> None:
+        self.inner = inner
+        self.name = inner.name
+        self.hedge_after_s = hedge_after_ms / 1000
+        self.counters = {"requests": 0, "hedges": 0, "hedge_wins": 0, "retries": 0}
+
+    async def stream(self, system: str, messages: list[Message], image_jpeg: bytes | None = None) -> AsyncIterator[str]:
+        self.counters["requests"] += 1
+        queue: asyncio.Queue = asyncio.Queue()
+        tasks: list[asyncio.Task] = []
+        done_attempts: set[int] = set()
+        last_error: Exception | None = None
+
+        async def attempt(idx: int) -> None:
+            try:
+                async for piece in self.inner.stream(system, messages, image_jpeg):
+                    await queue.put((idx, piece))
+                await queue.put((idx, None))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # reported through the queue
+                await queue.put((idx, exc))
+
+        def start(idx: int) -> None:
+            tasks.append(asyncio.create_task(attempt(idx)))
+
+        start(0)
+        winner: int | None = None
+        try:
+            while True:
+                can_hedge = winner is None and len(tasks) == 1 and self.hedge_after_s > 0
+                try:
+                    idx, item = await asyncio.wait_for(queue.get(), self.hedge_after_s if can_hedge else None)
+                except TimeoutError:
+                    self.counters["hedges"] += 1
+                    log.info("no text after %.0f ms – sending a hedged second request", self.hedge_after_s * 1000)
+                    start(1)
+                    continue
+                if winner is None:
+                    if isinstance(item, Exception) or item is None:
+                        done_attempts.add(idx)
+                        if isinstance(item, Exception):
+                            last_error = item
+                        if len(tasks) == 1:  # first attempt failed early: retry right away
+                            self.counters["retries"] += 1
+                            log.warning("answer request failed before any text (%s) – retrying once", item)
+                            start(1)
+                            continue
+                        if len(done_attempts) == len(tasks):
+                            if last_error is not None:
+                                raise last_error
+                            return
+                        continue
+                    winner = idx
+                    if idx == 1:
+                        self.counters["hedge_wins"] += 1
+                    for i, t in enumerate(tasks):
+                        if i != idx:
+                            t.cancel()
+                if idx != winner:
+                    continue
+                if item is None:
+                    return
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def build_llm(cfg: IntelligenceConfig) -> LLM | None:
     try:
         llm = GeminiLLM(cfg)
@@ -109,5 +192,5 @@ def build_llm(cfg: IntelligenceConfig) -> LLM | None:
     except LLMError as exc:
         log.warning("Answers disabled: %s. Add GEMINI_API_KEY to .env.", exc)
         return None
-    log.info("Answer model: %s (thinking=%s)", llm.name, cfg.llm_thinking)
-    return llm
+    log.info("Answer model: %s (thinking=%s, hedge after %d ms)", llm.name, cfg.llm_thinking, cfg.llm_hedge_after_ms)
+    return HedgedLLM(llm, cfg.llm_hedge_after_ms) if cfg.llm_hedge_after_ms > 0 else llm

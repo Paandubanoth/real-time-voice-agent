@@ -24,8 +24,14 @@ The end of speech is only *confirmed* after VAD_MIN_SILENCE_MS (400 ms) of
 silence. After PAUSE_MS (160 ms) of silence we already take a transcript
 snapshot and start the LLM + TTS, but hold every message back. If the user
 keeps talking, the early answer is cancelled and thrown away. If the end is
-confirmed, the held messages are released immediately – the LLM has had a
-~240 ms head start.
+confirmed, the final transcript is compared with the early one: only if they
+match are the held messages released (the LLM has had a ~150–250 ms head start);
+if they differ, the early answer is cancelled and the question is answered again
+from the final transcript. An answer is never spoken for a question that changed.
+
+Early starts are only made when the words so far look like a finished question
+(not ending in "the", "and", "of", …), at most a few times per utterance, so
+Gemini is not called for every short pause.
 
 Timing marks (server monotonic ms) are recorded for every turn; the browser
 reports first-byte and first-audible times, and each finished turn is appended
@@ -71,8 +77,9 @@ class TextChunker:
     _SENTENCE = re.compile(r"(?<=[.!?])[\"')\]]*\s+")
     _CLAUSE = re.compile(r"(?<=[,;:])\s+")
 
-    def __init__(self, first_min_chars: int = 24, max_chars: int = 240) -> None:
+    def __init__(self, first_min_chars: int = 24, max_chars: int = 240, first_max_chars: int = 80) -> None:
         self.first_min_chars = first_min_chars
+        self.first_max_chars = first_max_chars
         self.max_chars = max_chars
         self.buf = ""
         self.emitted = 0
@@ -97,9 +104,10 @@ class TextChunker:
                     break
         if ends:
             return self._take(min(ends))
-        if len(self.buf) > self.max_chars:  # no punctuation for a long time: cut at a space
-            cut = self.buf.rfind(" ", 0, self.max_chars)
-            return self._take(cut + 1 if cut > 0 else self.max_chars)
+        limit = self.first_max_chars if self.emitted == 0 else self.max_chars
+        if len(self.buf) > limit:  # no punctuation for a long time: cut at a space
+            cut = self.buf.rfind(" ", 0, limit)
+            return self._take(cut + 1 if cut > 0 else limit)
         return None
 
     def _take(self, end: int) -> str | None:
@@ -131,6 +139,29 @@ def looks_like_echo(question: str, answer: str, threshold: float = 0.6) -> bool:
     return sum(w in a for w in q) / len(q) >= threshold
 
 
+# --------------------------------------------------------------------------- early-start helpers
+# A question rarely ends with these words; if the partial transcript does, the user is
+# probably still talking, so an early answer would be wasted.
+_CONTINUATION = {
+    "a", "an", "the", "and", "or", "but", "so", "because", "if", "of", "to", "in", "on", "at", "with",
+    "for", "from", "about", "into", "is", "are", "was", "were", "am", "my", "your", "this", "that",
+    "these", "those", "what", "which", "who", "how", "where", "when", "why", "can", "could", "would",
+    "should", "do", "does", "did", "it's", "i'm", "um", "uh", "like", "than", "very",
+}
+MAX_EARLY_STARTS = 3  # per utterance
+
+
+def looks_complete(text: str) -> bool:
+    """Does the partial transcript look like a finished question/instruction?"""
+    words = _WORD.findall(text.lower())
+    return len(words) >= 2 and words[-1] not in _CONTINUATION
+
+
+def same_words(a: str, b: str) -> bool:
+    """Equal apart from case and punctuation."""
+    return _WORD.findall(a.lower()) == _WORD.findall(b.lower())
+
+
 # --------------------------------------------------------------------------- one answer
 @dataclass
 class Turn:
@@ -152,6 +183,7 @@ class Turn:
     logged: bool = False
     pieces: int = 0
     audio_ms: float = 0.0
+    transcribed: asyncio.Event = field(default_factory=asyncio.Event)
 
     def mark(self, name: str) -> None:
         self.marks.setdefault(name, mono_ms())
@@ -195,6 +227,7 @@ class TurnPipeline:
         self._chunks_since_partial = 0
         self._last_partial = ""
         self._spec: Turn | None = None
+        self._early_starts = 0  # in the current utterance
         self._active: Turn | None = None
         self._turns: dict[int, Turn] = {}
         self._next_turn = 1
@@ -203,6 +236,7 @@ class TurnPipeline:
         self._tasks: set[asyncio.Task] = set()
         self.counters = {"questions": 0, "answered": 0, "empty": 0, "errors": 0,
                          "speculative_started": 0, "speculative_used": 0, "speculative_discarded": 0,
+                         "speculative_skipped_incomplete": 0, "speculative_mismatch": 0,
                          "superseded": 0, "echo_ignored": 0}
 
     @property
@@ -216,6 +250,7 @@ class TurnPipeline:
         self._tx = self.asr.transcriber()
         self._chunks_since_partial = 0
         self._last_partial = ""
+        self._early_starts = 0
         self._discard_spec()
         for pcm in pre_roll:
             self._tx.feed(pcm)
@@ -235,8 +270,9 @@ class TurnPipeline:
     def speech_paused(self, trigger) -> None:
         if not (self.cfg.speculative and self._tx is not None and self.llm is not None):
             return
-        if self._spec is not None:
+        if self._spec is not None or self._early_starts >= MAX_EARLY_STARTS:
             return
+        self._early_starts += 1
         turn = self._new_turn(speculative=True)
         turn.mark("pause")
         self._spec = turn
@@ -254,15 +290,38 @@ class TurnPipeline:
         end = mono_ms()
         spec, self._spec = self._spec, None
         if spec is not None and not spec.cancelled and not forced:
-            turn = spec
-            self.counters["speculative_used"] += 1
-        else:
-            if spec is not None:
-                self._cancel(spec, "discarded")
-                self.counters["speculative_discarded"] += 1
-            turn = self._new_turn(speculative=False)
-            turn.task = self._spawn(self._run_turn(turn, tx.finish))
+            # Keep generating, but only release once the final transcript confirms the question.
+            spec.marks["speech_end"] = end
+            self._spawn(self._verify_and_release(spec, tx, end))
+            return
+        if spec is not None:
+            self._discard(spec)
+        turn = self._new_turn(speculative=False)
+        turn.task = self._spawn(self._run_turn(turn, tx.finish))
         turn.marks["speech_end"] = end
+        self._release(turn)
+
+    async def _verify_and_release(self, spec: Turn, tx: Transcriber, end: float) -> None:
+        final = await tx.finish()
+        spec.mark("asr_verified")
+        await spec.transcribed.wait()  # the early transcript (normally ready long before)
+        if not spec.cancelled and same_words(final, spec.question):
+            self.counters["speculative_used"] += 1
+            self._release(spec)
+            return
+        # The question changed (or the early start gave up): answer the final transcript instead.
+        if not spec.cancelled:
+            self.counters["speculative_mismatch"] += 1
+            log.info("[%s] early transcript %r != final %r – restarting", self.session_id, spec.question, final)
+            self._discard(spec)
+        turn = self._new_turn(speculative=False)
+        turn.marks["speech_end"] = end
+        turn.mark("asr_verified")
+
+        async def known() -> str:
+            return final
+
+        turn.task = self._spawn(self._run_turn(turn, known))
         self._release(turn)
 
     # ------------------------------------------------------------------ turn lifecycle
@@ -287,8 +346,12 @@ class TurnPipeline:
     def _discard_spec(self) -> None:
         spec, self._spec = self._spec, None
         if spec is not None:
-            self._cancel(spec, "discarded")
+            self._discard(spec)
+
+    def _discard(self, spec: Turn) -> None:
+        if not spec.cancelled:
             self.counters["speculative_discarded"] += 1
+        self._cancel(spec, "discarded")
 
     def _cancel(self, turn: Turn, reason: str) -> None:
         if turn.done or turn.cancelled:
@@ -336,6 +399,7 @@ class TurnPipeline:
             log.exception("[%s] turn %d crashed", self.session_id, turn.id)
             self._send(turn, {"type": "turn.error", "turn": turn.id, "message": "internal error while answering"})
         finally:
+            turn.transcribed.set()
             if not turn.cancelled:
                 turn.done = True
                 turn.mark("done")
@@ -364,6 +428,13 @@ class TurnPipeline:
         question = await transcribe()
         turn.mark("asr_final")
         turn.question = question
+        turn.transcribed.set()
+        if turn.speculative and not turn.released and not looks_complete(question):
+            # Probably mid-sentence: don't spend a Gemini call; the normal path answers at the end.
+            self.counters["speculative_skipped_incomplete"] += 1
+            turn.cancelled = True
+            self._turns.pop(turn.id, None)
+            return
         if not question:
             self.counters["empty"] += 1
             self._send(turn, {"type": "turn.empty", "turn": turn.id, "utterance_id": turn.utterance_id})
@@ -390,10 +461,29 @@ class TurnPipeline:
 
         pieces: asyncio.Queue[str | None] = asyncio.Queue()
         speaker = asyncio.create_task(self._speak(turn, pieces))
+        # The LLM stream is read by its own task into a queue, so we can stop waiting for the
+        # first full clause if the stream stalls (cancelling a read of the stream itself would break it).
+        deltas: asyncio.Queue = asyncio.Queue()
+        reader = asyncio.create_task(self._read_llm(self.llm.stream(SYSTEM_PROMPT, messages, image), deltas))
+        stall = self.cfg.first_piece_stall_ms / 1000
         try:
-            chunker = TextChunker(self.cfg.first_chunk_min_chars)
+            chunker = TextChunker(self.cfg.first_chunk_min_chars, first_max_chars=self.cfg.first_chunk_max_chars)
             turn.mark("llm_request")
-            async for delta in self.llm.stream(SYSTEM_PROMPT, messages, image):
+            while True:
+                waiting_first = stall > 0 and chunker.emitted == 0 and chunker.buf.strip() != ""
+                try:
+                    delta = await asyncio.wait_for(deltas.get(), stall if waiting_first else None)
+                except TimeoutError:
+                    for piece in chunker.flush():  # stream stalled: speak the words we have
+                        chunker.emitted += 1
+                        self.counters["first_piece_stall_flush"] = self.counters.get("first_piece_stall_flush", 0) + 1
+                        turn.mark("first_piece")
+                        pieces.put_nowait(piece)
+                    continue
+                if delta is None:
+                    break
+                if isinstance(delta, BaseException):
+                    raise delta
                 turn.mark("llm_first_token")
                 turn.answer += delta
                 self._send(turn, {"type": "turn.text", "turn": turn.id, "delta": delta})
@@ -405,11 +495,25 @@ class TurnPipeline:
                 turn.mark("first_piece")
                 pieces.put_nowait(piece)
         finally:
+            reader.cancel()
             pieces.put_nowait(None)
             if turn.cancelled:
                 speaker.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
             await asyncio.gather(speaker, return_exceptions=turn.cancelled)
         self.counters["answered"] += 1
+
+    @staticmethod
+    async def _read_llm(stream, out: asyncio.Queue) -> None:
+        try:
+            async for delta in stream:
+                out.put_nowait(delta)
+            out.put_nowait(None)
+        except asyncio.CancelledError:
+            await stream.aclose()
+            raise
+        except Exception as exc:  # handed to the turn, which reports it
+            out.put_nowait(exc)
 
     def _start_msg(self, turn: Turn) -> dict[str, Any]:
         return {
@@ -432,7 +536,12 @@ class TurnPipeline:
             return
         while (piece := await pieces.get()) is not None:
             turn.pieces += 1
+            start = mono_ms()
+            first = True
             async for pcm in self.tts.stream(piece):
+                if first:
+                    self.stats.record("tts_piece_ms", mono_ms() - start)  # text in -> first audio out
+                    first = False
                 turn.mark("tts_first_chunk")
                 turn.audio_ms += 1000 * len(pcm) / self.tts.sample_rate
                 self._send(turn, pcm.astype("<i2").tobytes())
@@ -480,7 +589,7 @@ class TurnPipeline:
         return task
 
     def _public_marks(self, turn: Turn) -> dict[str, float | None]:
-        names = ("pause", "asr_final", "llm_request", "llm_first_token", "first_piece",
+        names = ("pause", "asr_final", "asr_verified", "llm_request", "llm_first_token", "first_piece",
                  "tts_first_chunk", "first_audio_sent", "llm_done", "done")
         return {n: turn.since_end(n) for n in names}
 
@@ -533,6 +642,7 @@ class TurnPipeline:
             "tts": self.tts.name if self.tts else None,
             "speculative": self.cfg.speculative,
             **self.counters,
+            "llm_requests": getattr(self.llm, "counters", {}),
         }
 
     async def close(self) -> None:

@@ -16,7 +16,7 @@ You don't need to know Python. Just follow the steps for your system.
 | **Python 3.11 or newer** | https://www.python.org/downloads/ | **Windows:** tick **"Add Python to PATH"** in the installer |
 | **Google Chrome** | https://www.google.com/chrome/ | Other browsers may work, but Chrome is tested |
 | **Git** (optional) | https://git-scm.com/downloads | Not needed if you download the ZIP |
-| **Gemini API key** (optional) | https://aistudio.google.com → "Get API key" | Free. Without a key, everything works except the AI scene descriptions |
+| **Gemini API key** | https://aistudio.google.com → "Get API key" | Free. Without a key the app runs, but gives no AI answers or scene descriptions |
 | Webcam + microphone | – | The browser asks for permission when you press **Start** |
 
 To check your Python version, open a terminal and type:
@@ -50,7 +50,7 @@ How to open a terminal inside a folder:
 
 ---
 
-## Step 2: Add your API key (optional, for AI descriptions)
+## Step 2: Add your API key (needed for AI answers and descriptions)
 
 1. Make a copy of the file `.env.example` and name the copy **`.env`** (exactly that, starting with a dot).
 
@@ -84,16 +84,19 @@ This is **one command** on every system:
 | **macOS** | `python3 run.py` | `./start.command` |
 | **Linux** | `python3 run.py` | `./start.command` |
 
-### What happens the first time (about 3–5 minutes, once)
+### What happens the first time (about 5–10 minutes, once)
 
 ```
 Python 3.11+ found
    ↓
 creates a private environment in the folder .venv
    ↓
-installs the libraries from requirements.txt   (FastAPI, OpenCV, ONNX Runtime, Gemini SDK …)
+installs the libraries from requirements.txt   (FastAPI, OpenCV, ONNX Runtime, Gemini SDK, speech tools …)
    ↓
-downloads the speech-detection model (Silero VAD, 2 MB) into models/
+starts the server and downloads the speech models into models/  (~150 MB, once):
+   • speech detection (Silero VAD, 2 MB)
+   • speech-to-text (Zipformer, 73 MB)
+   • voice (Piper "lessac", 63 MB)
    ↓
 starts the server  →  opens Chrome at http://127.0.0.1:8000
 ```
@@ -119,9 +122,15 @@ The server will stop automatically when you close the browser tab.
 1. Chrome opens the Voice Agent page.
 2. Press the **Start** button at the bottom.
 3. Chrome asks **"Allow camera and microphone?"** → click **Allow**.
-4. Talk. A voice bubble appears each time you finish a sentence.
-5. Show objects to the camera. The right panel shows **"What the assistant sees"** (needs the API key).
-6. Press **Stop** to turn off the camera and mic.
+4. **Use headphones** if you can, so the assistant doesn't hear its own voice.
+5. Show an object to the camera and **ask a question out loud**, for example *"What am I holding?"*
+   * Your words appear in a voice bubble as you speak.
+   * About a second after you stop, the answer is typed out **and spoken**.
+   * Ask follow-ups like *"What is its purpose?"*. The assistant remembers the conversation.
+6. The right panel shows **"What the assistant sees"** and the timings (**TTFAB**, **First sound**).
+7. Press **Stop** to turn off the camera and mic.
+
+Without a Gemini key, you still get speech detection, live captions and camera filtering, but no answers.
 
 The left sidebar keeps your chat history (in your browser only). **New chat** starts a fresh one.
 
@@ -140,6 +149,8 @@ The left sidebar keeps your chat history (in your browser only). **New chat** st
 | Start without opening a browser | `python run.py --no-browser` | `python3 run.py --no-browser` |
 | Run the automated tests | `.venv\Scripts\python -m pytest -q` | `.venv/bin/python -m pytest -q` |
 | Run the vision benchmark | `.venv\Scripts\python tools\vision_benchmark.py` | `.venv/bin/python tools/vision_benchmark.py` |
+| Run the answer-speed benchmark (app must be running) | `.venv\Scripts\python tools\turn_benchmark.py` | `.venv/bin/python tools/turn_benchmark.py` |
+| Summary of your own questions' timings | `.venv\Scripts\python -m backend.evaluation.benchmark` | `.venv/bin/python -m backend.evaluation.benchmark` |
 
 ---
 
@@ -154,6 +165,11 @@ The left sidebar keeps your chat history (in your browser only). **New chat** st
 | Camera/mic don't start | Click the camera icon in Chrome's address bar → Allow. Close other apps that use the camera (Zoom, Teams…) |
 | "address already in use" | The app is already running in another terminal. Close it, or run `python run.py` again (it reuses the running one) |
 | No AI descriptions; the panel says "Vision model not configured" | Add your key to `.env` (Step 2) and restart |
+| The answer says "answers need a Gemini key" | Same: add `GEMINI_API_KEY` to `.env` and restart |
+| "Gemini rate limit reached" / "high demand" | Google's free tier is busy. Wait a minute and ask again |
+| The assistant answers its own voice / talks to itself | Use headphones, or turn the speaker volume down |
+| The first start takes long or the browser doesn't open | The first start downloads ~150 MB of speech models. Wait, then open `http://127.0.0.1:8000` |
+| No sound from the answer | Check the volume, and click anywhere on the page once (browsers block sound until you click) |
 | "Installing dependencies failed" | Check your internet connection and run the command again. It continues where it stopped |
 
 ---

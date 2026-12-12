@@ -1,6 +1,6 @@
 # Work Done So Far: Explained Simply
 
-This document explains **everything we have built so far** (up to the end of Phase 2), in the order we built it,
+This document explains **everything we have built so far** (up to the end of Phase 3), in the order we built it,
 in plain language. Read it from top to bottom. By the end you should be able to explain the whole project to
 someone else.
 
@@ -14,12 +14,13 @@ someone else.
 6. [Phase 2: Smart video filtering and visual memory](#6-phase-2--smart-video-filtering--visual-memory)
 7. [Switching the AI to Gemini](#7-switching-the-ai-to-gemini)
 8. [One command for every computer](#8-one-command-for-every-computer)
-9. [The complete flow, start to finish](#9-the-complete-flow-start-to-finish)
-10. [Problems we hit and how we fixed them](#10-problems-we-hit-and-how-we-fixed-them)
-11. [Numbers we measured](#11-numbers-we-measured-all-real-none-made-up)
-12. [What comes next](#12-what-comes-next)
-13. [Glossary](#13-glossary-words-you-should-know)
-14. [Explaining it in 1 minute](#14-how-to-explain-this-project-in-1-minute)
+9. [Phase 3: The assistant talks back](#9-phase-3-the-assistant-talks-back)
+10. [The complete flow, start to finish](#10-the-complete-flow-start-to-finish)
+11. [Problems we hit and how we fixed them](#11-problems-we-hit-and-how-we-fixed-them)
+12. [Numbers we measured](#12-numbers-we-measured-all-real-none-made-up)
+13. [What comes next](#13-what-comes-next)
+14. [Glossary](#14-glossary-words-you-should-know)
+15. [Explaining it in 1 minute](#15-how-to-explain-this-project-in-1-minute)
 
 ---
 
@@ -40,8 +41,8 @@ The assignment (Wipro Top Coder Challenge) splits the work into **4 phases**:
 |---|---|---|---|
 | 1 | Streaming ingestion and VAD | Get the mic and camera data to the server and detect when you speak | ✅ Done |
 | 2 | Dynamic visual buffering and token optimization | Only send *important* camera frames to the AI and remember what it saw | ✅ Done |
-| 3 | Streaming AI answer and speech (TTFAB < 500 ms) | Turn your speech into text, ask the AI, and speak the reply fast | ⏳ Next |
-| 4 | Barge-in (< 150 ms) | Let you interrupt the assistant while it talks | ⏳ Later |
+| 3 | Streaming AI answer and speech (TTFAB < 500 ms) | Turn your speech into text, ask the AI, and speak the reply fast | ✅ Built · ⚠️ speed target not met (Gemini is slow) |
+| 4 | Barge-in (< 150 ms) | Let you interrupt the assistant while it talks | ⏳ Next |
 
 The rule we follow: **finish and test one phase before starting the next.**
 
@@ -107,8 +108,10 @@ need this because audio and video flow **continuously**, many times per second.
    │   ├── streaming/          ← WebSocket handling and the message format
    │   ├── ingestion/          ← audio, video and speech detection (Phase 1)
    │   ├── vision/             ← frame filtering, memory and the AI describer (Phase 2)
+   │   ├── intelligence/       ← speech-to-text, Gemini answers, voice, conversation memory (Phase 3)
    │   └── evaluation/         ← timing and measurement tools
-   ├── tests/                  ← automatic tests for Phase 1 and Phase 2
+   ├── models/                 ← AI model files, downloaded automatically on first run (not in Git)
+   ├── tests/                  ← automatic tests for Phases 1–3 (48 tests)
    ├── tools/                  ← test clients and the benchmark script
    └── reports/                ← benchmark results
    ```
@@ -497,7 +500,178 @@ the `certifi` certificate bundle.
 
 ---
 
-## 9. The complete flow, start to finish
+## 9. Phase 3: The assistant talks back
+
+### 9.1 The goal and the problem
+
+**Goal:** you ask a question out loud and the assistant **answers out loud**, starting within **0.5 s** after you
+stop talking. The assignment calls this **TTFAB**: Time To First Audio Byte.
+
+An answer needs three AI steps, one after another:
+
+```
+your voice ──► (1) speech-to-text ──► (2) AI writes the answer ──► (3) text-to-speech ──► speaker
+```
+
+Done naively, each step waits for the previous one to finish **completely**: transcribe all of it, then write
+the full answer, then make the whole audio file. That adds up to several seconds. The whole of Phase 3 is about
+**not waiting**.
+
+### 9.2 Choosing the tools: we measured first
+
+Before writing code, we **measured** the options with your Gemini key:
+
+| Idea | Measured | Decision |
+|---|---|---|
+| Send the question as audio to Gemini | ~30 s (!) | ❌ far too slow |
+| Send the question as text to Gemini | first word after 0.4–1.2 s | ✅ use Gemini for the answer only |
+| Text + camera image to Gemini | ~1.0 s (+450 ms) | only when really needed |
+| Local speech-to-text (sherpa-onnx) | ready ~5–100 ms after you stop | ✅ runs on your laptop, free |
+| Local voice (Piper) | short sentence in ~40 ms | ✅ runs on your laptop, free |
+
+Your key has **no Gemini voice models**, so speech-to-text and the voice run **locally**. Bonus: they are free
+and have no network delay.
+
+### 9.3 Step 1: Speech-to-text WHILE you talk (`backend/intelligence/asr.py`)
+
+* The model is a **streaming Zipformer transducer** (73 MB). "Streaming" means it can take audio piece by piece
+  and keep a running guess of the words.
+* Every 32 ms audio chunk goes to it **while you are still talking**, on a separate thread so the server never
+  freezes. When you stop, almost all the work is already done.
+* Every 300 ms, the current guess is sent to the browser as a **live caption** in your voice bubble.
+* The model outputs `WHAT AM I HOLDING`, so we tidy it to `What am I holding?`.
+
+**Lesson learned:** we first used a smaller 20M-parameter model. It kept losing the first words ("What device am I
+holding" became "I holding"). We compared three models on the same questions and switched to the one that got
+them all right. Later, the benchmark showed the **last** syllable was sometimes cut ("holding" → "hold"). The
+model needs a bit of silence after the last word, so we raised the silence we add at the end from 0.4 s to 0.8 s.
+Exact transcripts went from 11 to 17 of 25.
+
+### 9.4 Step 2: What the AI is told (`backend/intelligence/context_manager.py`)
+
+For every question, Gemini gets:
+
+```
+SYSTEM RULES   "You are a voice assistant that can see… answer in 1–2 short spoken sentences, no lists…"
+HISTORY        the last 8 questions and answers          ← so "What is ITS purpose?" works
+VISUAL CONTEXT the Phase 2 memory as text: current view, objects, recent changes, seen earlier
+CHANGES        "Changed since the user's previous question: appeared: ball"
+QUESTION       "USER SAID: What is its purpose?"
+```
+
+* **Text, not images, by default:** the camera description was prepared in the background (Phase 2), so it costs
+  nothing at question time.
+* **The image is attached only** when the scene *really* changed and has no description yet, because the image
+  costs +450 ms. The first version attached it too often (11 of 25 questions), because a tiny head movement
+  when you start talking created a "re-check" keyframe. Now re-check keyframes don't count, and the image is
+  attached 0 of 25 times.
+* Memory is kept **per chat** (the sidebar chats), so switching chats keeps the right conversation.
+
+### 9.5 Step 3: Streaming answer → speakable pieces (`backend/intelligence/llm.py`, `pipeline.py`)
+
+Gemini sends the answer in pieces ("You're holding", " a smartphone,", " which is…"). We don't wait for the end:
+
+* The text is shown in the chat as it arrives (typing effect).
+* A **text chunker** cuts it into pieces that can be spoken. The **first piece** may end at a comma once it is
+  24+ characters long, so the first sound comes sooner. After that, whole sentences.
+
+### 9.6 Step 4: Voice, piece by piece (`backend/intelligence/tts.py`)
+
+* Each piece goes into a **queue**. A separate task takes pieces from the queue and turns them into audio with
+  the Piper voice (~40–100 ms per sentence).
+* This is **pipelining**: while piece 1 is being spoken, Gemini is still writing piece 3 and Piper is making piece 2.
+* The audio is cut into **200 ms chunks** and sent to the browser as binary WebSocket messages (kind = 3), with
+  the **turn number** in the header.
+
+### 9.7 Step 5: Gap-free playback in the browser (`frontend/app.js`, `player`)
+
+* Each chunk is scheduled to start exactly when the previous one ends (Web Audio API), so there are no gaps or clicks.
+* Sound starts with the **first** chunk; the rest of the answer is still being made.
+* Chunks with an **old turn number** are ignored, so an old, replaced answer can never play.
+* When the answer is done, the browser keeps a copy so you can **replay** it (▶ button).
+
+### 9.8 The big trick: speculative early start
+
+The end of a question is only **confirmed** after **400 ms of silence** (the Phase 1 rule). Waiting for that wastes time, so:
+
+```
+you stop talking
+   │ 160 ms silence  → take the transcript NOW and start Gemini + voice… but HOLD everything back
+   │ (you keep talking?) → throw the early answer away, nothing was sent
+   │ 400 ms silence  → end confirmed → RELEASE the held answer immediately
+```
+
+In the benchmark, the transcript was ready **~130 ms before** the end was even confirmed, and Gemini had a
+150–250 ms head start.
+
+### 9.9 Safety: echo guard
+
+With laptop speakers, the microphone can hear the assistant's own voice. That would be transcribed as a new
+question and answered, starting a loop. So: if a "question" arrives while the previous answer may still be
+playing, and **60%+ of its words come from that answer**, it is ignored. Headphones are still best.
+
+### 9.10 How we measure (honestly)
+
+| Mark | Where | Meaning |
+|---|---|---|
+| speech end | browser clock | capture time of the audio chunk that confirmed you stopped |
+| final transcript, first AI text, first piece, first voice chunk, first audio sent | server | each step's time, relative to the speech end |
+| **TTFAB** | browser clock | first answer audio byte arrived − speech end |
+| **First sound** | browser clock | when the first chunk is actually heard (includes the speaker's output delay) |
+
+Both TTFAB ends are measured on the **same clock** (the browser's), so the result is exact. Every answer is saved in
+`reports/turns.jsonl`.
+
+`tools/turn_benchmark.py` is a robot user: it speaks 25 questions (generated with the Mac's voice) in real time
+while showing a fake webcam of someone holding a phone, and writes `reports/phase3_benchmark.md`.
+
+### 9.11 The honest result
+
+| | Median | Best | Worst | Under 500 ms |
+|---|---|---|---|---|
+| Run 1 | 946 ms | 484 ms | 3856 ms | 3 / 25 |
+| Run 2 (after fixes) | 1113 ms | 543 ms | 1678 ms | 0 / 25 |
+| Final settings (after the optimisation round) | 668 ms | 406 ms | 908 ms | 5 / 25 |
+
+**Why not under 500 ms?** Almost all the time is **Gemini thinking of its first word** (median ~840 ms after the
+end of speech). Our own steps are fast: the transcript is ready *before* the end is confirmed, and the voice takes
+~100 ms. Gemini also got slower during the day: one-line questions took ~560 ms in the morning and ~900 ms in the
+evening, with "high demand" errors. Run 2 was slower than run 1 because of this, not because of our fixes.
+
+To really get under 500 ms we would need a **faster answer model**: for example a very fast cloud service (Groq)
+or a small model running on the laptop (Ollama). That is a decision still to make.
+
+### 9.12 Optimisation round (your 5 prompts)
+
+We checked five improvement ideas against the code, kept what helped, and measured before and after.
+
+| Idea | What we found / did | Effect |
+|---|---|---|
+| 1. Early answer from partial transcripts | Already existed (early start at a 160 ms pause). **Added:** the early answer is only released if the **final transcript has the same words**; otherwise it is thrown away and the real question is answered. Early starts only when the words look like a finished question (not ending in "the", "of", "and"…), at most 3 per question. | **Correctness**: it caught "objec" vs "object" and "funds" vs "funs" and answered the right question. Fewer wasted Gemini calls. |
+| 2. Faster Gemini | Tested 4 models side by side: `3.5-flash-lite` is fastest (543 ms vs 1085–1259 ms). A shorter prompt made **no difference** (the prompt is only ~150 tokens), so we kept it. **Added: hedged request** (no text after 750 ms → ask again, first reply wins; an early error → instant retry) and a **stall flush** (if Gemini pauses after its first words, speak them). | Slow tail cut: **p95 1074 → 869 ms, worst 1709 → 908 ms** |
+| 3. Piper voice | Already persistent, queued, in memory, ordered, cancellable. Added a timing stat (`tts_piece_ms`). | No change needed (~40–100 ms per piece) |
+| 4. Chunk size / playback | Each piece is made in one go, then sent as chunks right away, so a smaller chunk doesn't make the first byte faster. The browser starts the first chunk 5 ms ahead. | No change needed |
+| 5. Vision independent | Already independent; Gemini Vision errors during the benchmark never affected an answer. | No change needed |
+
+**Honest result:** the median stayed about the same (625 → 668 ms; it moves by ±100 ms between runs because of
+Gemini), and **20% of answers were under 500 ms both before and after**. Only a faster answer model would move
+the median below 500 ms.
+
+**Learning:** in a real system, *averages* are often set by the slowest outside service. What you can still
+control is the **tail** (the slow cases) and **correctness** (never answering the wrong question).
+
+### 9.13 Testing
+
+* **19 automatic tests** (`tests/test_phase3.py`) cover the text chunker, echo check, transcript tidy-up,
+  conversation memory, the real speech-to-text and voice models, the early start (held, released, or thrown
+  away), follow-up questions, repeated questions, a new question replacing an unfinished answer, errors, and a
+  full WebSocket run.
+* The tests use a **fake AI**, so they are free and never call Gemini. A `tests/conftest.py` file blanks the
+  API keys during tests.
+
+---
+
+## 10. The complete flow, start to finish
 
 ```
 1.  You run:  python run.py
@@ -508,18 +682,20 @@ the `certifi` certificate bundle.
 6.  Every 32 ms:  mic chunk → [header + 512 samples] → server → audio queue → Silero VAD
 7.  Every 125–500 ms: camera frame → [header + JPEG] → server → video queue → decode → frame filter
 8.  You start talking → VAD: speech_start → top pill shows "You're speaking" + server re-checks the camera view
-9.  You stop talking for 400 ms → VAD: speech_end → browser shows your voice bubble
-10. Scene changes → keyframe → Gemini describes it → memory updated → panel + scene card
-11. Every second → server sends stats (queues, drops, latency) → right panel numbers
-12. You press STOP → camera/mic off → session closed cleanly
-13. You close the tab → 5 s later → server stops by itself
+    …while you talk: speech-to-text runs on every chunk → live captions in your voice bubble
+9.  You stop talking: after 160 ms of silence → transcript snapshot → Gemini + voice start early (held back)
+10. After 400 ms of silence → VAD: speech_end → voice bubble shows what you said → held answer released
+11. Answer text streams into the chat; voice chunks (200 ms) play in the browser as they arrive
+12. Browser measures TTFAB + first sound → reports them to the server → saved in reports/turns.jsonl
+13. Scene changes → keyframe → Gemini describes it → memory updated → panel (chat card only at the start)
+14. Every second → server sends stats (queues, drops, latency, answer timings) → right panel numbers
+15. You press STOP → camera/mic off → session closed cleanly
+16. You close the tab → 5 s later → server stops by itself
 ```
-
-**Phase 3 will plug in after step 9:** speech → text (ASR) → AI answer using the context text → voice (TTS).
 
 ---
 
-## 10. Problems we hit and how we fixed them
+## 11. Problems we hit and how we fixed them
 
 These are worth learning from: real engineering is mostly finding and fixing problems like these.
 
@@ -536,10 +712,19 @@ These are worth learning from: real engineering is mostly finding and fixing pro
 | `.env` comments crashed the settings | `0.5  # comment` was read as one value | The loader now strips comments |
 | SSL error downloading the model on fresh Macs | python.org Python has no certificates | Use the `certifi` bundle |
 | Repeated "Sees: ball" cards | The fresh check when you speak re-described the same scene | Only add a card when something changed |
+| Scene cards appeared without any question | Every scene change added a card | One card at Start; later changes are shown with your next answer |
+| No answer after a question | Answers are Phase 3 | Built Phase 3 |
+| Gemini with audio input took ~30 s | Audio questions are slow on this model | Local speech-to-text, Gemini gets text |
+| First words of questions lost | The small 20M speech model | Compared 3 models, switched to the accurate one |
+| Last syllable cut ("hold" instead of "holding") | Too little silence after the last word for the model | 0.4 s → 0.8 s of added silence |
+| Camera image sent too often (+450 ms each) | Tiny head movements created "re-check" keyframes | Only real scene changes attach the image |
+| Tests used the real Gemini key | Tests start the real server | `tests/conftest.py` blanks the keys; tests use a fake AI |
+| Speech models would have been uploaded to GitHub (~140 MB) | `.gitignore` only covered `models/*.onnx` | Ignore the whole `models/` folder |
+| Model download failed once (network hiccup) | No retry | The downloader now retries up to 4 times |
 
 ---
 
-## 11. Numbers we measured (all real, none made up)
+## 12. Numbers we measured (all real, none made up)
 
 ### Phase 1
 
@@ -572,23 +757,26 @@ These are worth learning from: real engineering is mostly finding and fixing pro
 | Image tokens | 54,940 → 1,834 (**−96.7%**) |
 | Analysis / decode per frame | 1.4 ms / 2.0 ms |
 
+### Phase 3: 25 spoken questions, real Gemini (final settings)
+
+| What (after the end of the question is confirmed) | Median | Best | Worst |
+|---|---|---|---|
+| Transcript ready | **−129 ms** (before the end!) | −176 ms | +46 ms |
+| Gemini's first word | 512 ms | 240 ms | 811 ms |
+| **TTFAB** (first answer audio byte) | **668 ms** | 406 ms | 908 ms |
+| Under 500 ms | **5 / 25** (earlier runs: 3 / 25 and 0 / 25) | | |
+| Questions heard exactly | 17 / 25 | | |
+
 > **Why is 1.5 s for Gemini OK when the target is 0.5 s?** Because the description happens **in the
 > background, when the scene changes**, not when you ask a question. When you ask, the answer AI in Phase 3 reads
 > the **already-prepared text**, so the vision delay is not on the critical path.
 
 ---
 
-## 12. What comes next
+## 13. What comes next
 
-**Phase 3: the assistant talks back (target: first sound < 500 ms after you stop speaking)**
-
-```
-your speech → ASR (speech-to-text, streaming) → LLM (answer, streaming, + visual context text)
-            → TTS (text-to-speech, streaming) → speaker
-```
-
-The key trick is **pipelining**: don't wait for each step to fully finish. As soon as the first few words of the
-answer exist, start turning them into sound. That's how you get under 500 ms.
+**Decision pending: a faster answer model** to reach TTFAB < 500 ms (Groq cloud, a local Ollama model, or keep
+Gemini and report the real ~1 s).
 
 **Phase 4: barge-in.** If you start talking while the assistant speaks, stop its voice and cancel the AI work
 within **150 ms**, then listen to you.
@@ -597,7 +785,7 @@ within **150 ms**, then listen to you.
 
 ---
 
-## 13. Glossary: words you should know
+## 14. Glossary: words you should know
 
 | Word | Meaning |
 |---|---|
@@ -630,10 +818,20 @@ within **150 ms**, then listen to you.
 | **.env** | A private file with settings and secret keys, never uploaded |
 | **venv (.venv)** | A private folder of Python libraries just for this project |
 | **Synthetic data** | Computer-generated test data where we know the right answer |
+| **ASR** | Automatic Speech Recognition: speech → text |
+| **LLM** | Large Language Model: the AI that writes the answer (Gemini) |
+| **TTS** | Text-To-Speech: text → voice audio (Piper) |
+| **Streaming** | Handling data piece by piece as it arrives, instead of waiting for all of it |
+| **Pipelining** | Several steps working at the same time on different pieces (like a factory line) |
+| **TTFT** | Time To First Token: how long the AI takes to produce its first word |
+| **Speculative start** | Starting work before we're sure it's needed, and throwing it away if it isn't |
+| **Transducer / Zipformer** | The type of speech-to-text model we use; it can work in streaming mode |
+| **Echo** | The assistant's own voice coming back into the microphone from the speakers |
+| **Turn** | One question and its answer |
 
 ---
 
-## 14. How to explain this project in 1 minute
+## 15. How to explain this project in 1 minute
 
 > "It's a real-time voice assistant that can see through the webcam. The browser streams the microphone in 32 ms
 > chunks and camera frames over one WebSocket to a Python FastAPI server. On the server, the Silero VAD model
@@ -642,6 +840,9 @@ within **150 ms**, then listen to you.
 > cheaply with OpenCV and only send a **keyframe** when the scene really changed and has become still. That
 > filters about 95–98% of frames and cuts image tokens by about 97%, while still catching every real change in
 > our tests. Gemini describes each keyframe in a fixed JSON format, and we keep a short text memory of what's
-> visible and what changed. Next, Phase 3 uses that memory to answer spoken questions with streaming
-> speech-to-text, AI and text-to-speech, aiming to start speaking within half a second, and Phase 4 lets you
-> interrupt it."
+> visible and what changed. For answers, speech is turned into text on the laptop *while* you talk, Gemini
+> writes the answer from your question, the conversation so far and that visual memory, and a local voice speaks
+> it sentence by sentence while the rest is still being written. We even start the answer early, before we're
+> sure you've finished, and throw it away if you keep talking. Our own steps take only a few hundred
+> milliseconds; Gemini's first word is the slow part, so we measure about 1 second today instead of the 0.5 s
+> target, and we report that honestly. Phase 4 lets you interrupt the assistant while it speaks."

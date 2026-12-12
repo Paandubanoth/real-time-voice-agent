@@ -143,6 +143,9 @@ class IntelligenceConfig:
     llm_max_tokens: int = field(default_factory=lambda: _env_int("LLM_MAX_TOKENS", 400))
     llm_timeout_s: float = 20.0
     history_turns: int = 8  # past question/answer pairs kept for follow-ups ("what is its purpose?")
+    # Hedged request: if no text has arrived after this long, send the same request again and use
+    # whichever answers first (cuts the slow tail of cloud latency). 0 = off.
+    llm_hedge_after_ms: int = field(default_factory=lambda: _env_int("LLM_HEDGE_AFTER_MS", 750))
     # --- speech synthesis (local, Piper) ---
     tts_voice: str = field(default_factory=lambda: os.environ.get("TTS_VOICE", "en_US-lessac-medium"))
     tts_chunk_ms: int = 200  # audio is sent to the browser in pieces of this length
@@ -154,6 +157,11 @@ class IntelligenceConfig:
     pause_ms: int = field(default_factory=lambda: _env_int("PAUSE_MS", 160))
     # The first spoken piece may end at a comma once it has this many characters (faster first audio).
     first_chunk_min_chars: int = 24
+    # A long first sentence without any comma is cut at a word boundary after this many characters.
+    first_chunk_max_chars: int = 80
+    # If the answer stream stalls this long after its first words, speak what has arrived instead
+    # of waiting for a comma/full stop (Gemini sometimes pauses ~1 s after the first few words).
+    first_piece_stall_ms: int = field(default_factory=lambda: _env_int("FIRST_PIECE_STALL_MS", 250))  # 0 = off
 
 
 @dataclass(frozen=True)

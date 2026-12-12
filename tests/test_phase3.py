@@ -373,3 +373,123 @@ def test_websocket_question_to_spoken_answer():
     assert all(d["answer"] == llm.answer for d in done)
     assert voice_turns == {s["turn"] for s in starts}
     assert "What device am I holding right now?" in [m.text for m in llm.calls[1]]  # memory of turn 1
+
+
+# ------------------------------------------------------------------ optimisations (early start checks, hedging)
+class ChangingTranscriber(FakeTranscriber):
+    """Early snapshot hears one thing, the final transcript another."""
+
+    def __init__(self, early: str, final: str) -> None:
+        super().__init__(final)
+        self.early = early
+
+    async def snapshot(self) -> str:
+        return self.early
+
+
+class ChangingASR:
+    name = "fake:asr"
+
+    def __init__(self, early: str, final: str) -> None:
+        self.early, self.final = early, final
+
+    def transcriber(self):
+        return ChangingTranscriber(self.early, self.final)
+
+
+def test_early_answer_is_never_spoken_when_final_transcript_differs():
+    async def run():
+        llm = FakeLLM()
+        p, events, voice = make_pipeline(ChangingASR("What am I holding?", "What am I holding in my left hand?"), llm)
+        await speak(p, end=False)
+        await asyncio.sleep(0.3)  # the early answer is ready (held)
+        await p.on_speech_end()
+        await wait_for(events, "turn.done")
+        return p, events, llm
+
+    p, events, llm = asyncio.run(run())
+    starts = [e for e in events if e["type"] == "turn.start"]
+    assert [s["question"] for s in starts] == ["What am I holding in my left hand?"]  # only the final one
+    assert starts[0]["speculative"] is False
+    assert p.counters["speculative_mismatch"] == 1
+    assert "USER SAID: What am I holding in my left hand?" in llm.calls[-1][-1].text
+
+
+def test_early_start_skipped_when_question_looks_unfinished():
+    async def run():
+        llm = FakeLLM()
+        p, events, voice = make_pipeline(ChangingASR("Tell me about the", "Tell me about the phone"), llm)
+        await speak(p)
+        await wait_for(events, "turn.done")
+        return p, llm
+
+    p, llm = asyncio.run(run())
+    assert p.counters["speculative_skipped_incomplete"] == 1
+    assert len(llm.calls) == 1  # no wasted Gemini call for the unfinished words
+
+
+def test_hedged_request_uses_the_faster_stream_and_retries_errors():
+    from backend.intelligence.llm import HedgedLLM
+
+    class Flaky:
+        name = "fake"
+
+        def __init__(self, plan):
+            self.plan = list(plan)  # per attempt: ("slow"|"fast"|"fail")
+
+        async def stream(self, system, messages, image_jpeg=None):
+            kind = self.plan.pop(0)
+            if kind == "fail":
+                raise LLMError("503 high demand")
+            await asyncio.sleep(0.5 if kind == "slow" else 0.01)
+            for w in (f"{kind} ", "answer."):
+                yield w
+
+    async def collect(llm):
+        t = time.perf_counter()
+        out = "".join([x async for x in llm.stream("s", [Message("user", "q")])])
+        return out, time.perf_counter() - t
+
+    hedged = HedgedLLM(Flaky(["slow", "fast"]), hedge_after_ms=100)
+    out, took = asyncio.run(collect(hedged))
+    assert out == "fast answer." and took < 0.4  # second request won, no mixing
+    assert hedged.counters["hedges"] == 1 and hedged.counters["hedge_wins"] == 1
+
+    retry = HedgedLLM(Flaky(["fail", "fast"]), hedge_after_ms=1000)
+    out, _ = asyncio.run(collect(retry))
+    assert out == "fast answer." and retry.counters["retries"] == 1
+
+    both_fail = HedgedLLM(Flaky(["fail", "fail"]), hedge_after_ms=1000)
+    with pytest.raises(LLMError):
+        asyncio.run(collect(both_fail))
+
+
+def test_long_first_sentence_is_cut_at_a_word():
+    c = TextChunker(24, first_max_chars=80)
+    out = c.push("Did you know the first mobile phone call was made in nineteen seventy-three by a guy standing")
+    assert len(out) == 1 and len(out[0]) <= 80 and not out[0].endswith(" ")
+
+
+def test_first_words_are_spoken_when_the_answer_stream_stalls():
+    class Stalling:
+        name = "fake"
+
+        async def stream(self, system, messages, image_jpeg=None):
+            yield "You've been"
+            await asyncio.sleep(0.8)  # the cloud model pauses after its first words
+            yield " holding a phone the whole time."
+
+    async def run():
+        p, events, voice = make_pipeline(FakeASR(["Summarise what you saw"]), Stalling())
+        t = time.perf_counter()
+        await speak(p, pause=False)
+        while not voice:
+            await asyncio.sleep(0.01)
+        first_audio = time.perf_counter() - t
+        await wait_for(events, "turn.done")
+        return p, first_audio, events
+
+    p, first_audio, events = asyncio.run(run())
+    assert first_audio < 0.6  # did not wait for the stalled rest of the sentence
+    assert p.counters["first_piece_stall_flush"] == 1
+    assert [e for e in events if e["type"] == "turn.done"][0]["answer"] == "You've been holding a phone the whole time."
