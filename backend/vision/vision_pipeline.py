@@ -133,7 +133,7 @@ class VisionPipeline:
     async def run(self) -> None:
         if self.describer is None:
             self.emit({"type": "vision.status", "model": None,
-                       "message": "Vision model not configured – add ANTHROPIC_API_KEY to .env to get scene descriptions."})
+                       "message": "Vision model not configured – add GEMINI_API_KEY to .env to get scene descriptions."})
             return
         self.emit({"type": "vision.status", "model": self.describer.name, "message": "ready"})
         while True:

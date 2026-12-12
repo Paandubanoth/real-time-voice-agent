@@ -11,3 +11,4 @@ anthropic==2.20.0            # vision-language model (Phase 2) – optional at r
 pytest==9.2.0
 httpx2==2.18.1               # required by starlette.testclient
 google-genai==3.9.0
+certifi==2026.11.20

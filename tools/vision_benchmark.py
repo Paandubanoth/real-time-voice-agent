@@ -18,7 +18,7 @@ when each real scene change happens and what is visible in every frame. We measu
 
 --vlm-images DIR: every image file named like `<label>_anything.jpg` (e.g. laptop_1.jpg,
 water-bottle_2.jpg) is described by the configured vision model and counted as correct
-when the label appears in its objects / main object. Needs ANTHROPIC_API_KEY and costs money.
+when the label appears in its objects / main object. Needs GEMINI_API_KEY (or ANTHROPIC_API_KEY) in .env; each photo is one paid/quota API call.
 """
 
 from __future__ import annotations
@@ -144,7 +144,7 @@ async def vlm_accuracy(folder: Path) -> list[tuple[str, str, bool, float, str]]:
 
     describer = build_describer(settings.vision)
     if describer is None:
-        sys.exit("No vision model configured – set ANTHROPIC_API_KEY in .env (see .env.example).")
+        sys.exit("No vision model configured – set GEMINI_API_KEY in .env (see .env.example).")
     files = sorted(p for p in folder.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
     if not files:
         sys.exit(f"no images in {folder}")

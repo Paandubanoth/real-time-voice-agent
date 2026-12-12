@@ -38,8 +38,15 @@ def ensure_model(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     log.info("Downloading Silero VAD model to %s", path)
     tmp = path.with_suffix(".part")
-    urllib.request.urlretrieve(SILERO_ONNX_URL, tmp)
-    tmp.rename(path)
+    # Use certifi's CA bundle: python.org builds on macOS ship without trusted certificates.
+    import ssl
+
+    import certifi
+
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    with urllib.request.urlopen(SILERO_ONNX_URL, context=ctx, timeout=60) as r, open(tmp, "wb") as f:
+        f.write(r.read())
+    tmp.replace(path)
     return path
 
 

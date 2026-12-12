@@ -1,313 +1,233 @@
 # Real-Time Multimodal Voice Agent
 
-Browser-based assistant that sees (webcam), listens (microphone), and — in later
-phases — answers with streaming speech and supports barge-in. Built for the
-Wipro Top Coder Challenge (sub-500 ms video-to-speech streaming).
+A voice assistant in the browser that **listens** (microphone), **sees** (webcam) and, once Phase 3 is built,
+**talks back** in under half a second. Built for the **Wipro Top Coder Challenge**:
+*Real-Time Multimodal Voice Agent (Sub-500 ms Video-to-Speech Streaming)*.
 
-| Phase | Scope | Status |
+| Phase | What it does | Status |
 |---|---|---|
-| 1 | Streaming ingestion (audio + video over WebSocket), Silero VAD, speech start/end | **done** |
-| 2 | Dynamic frame sampling, scene-change detection, visual buffer, vision model | **done** |
-| 3 | Streaming ASR → multimodal LLM → streaming TTS, TTFAB measurement | planned |
-| 4 | Barge-in: cancel playback / LLM / TTS in < 150 ms | planned |
+| 1 | Stream mic and camera to the server; detect when you start and stop speaking (VAD) | ✅ Done |
+| 2 | Send only *important* camera frames to the AI; describe them; remember what was seen | ✅ Done |
+| 3 | Speech → text → AI answer → voice, streaming, first sound in **< 500 ms** | ⏳ Next |
+| 4 | Barge-in: interrupt the assistant while it talks, stop in **< 150 ms** | ⏳ Planned |
+
+📄 **Other documents in this folder**
+
+| File | What's inside |
+|---|---|
+| [HOW_TO_RUN.md](HOW_TO_RUN.md) | Step-by-step guide to run the app on **Windows, macOS and Linux** |
+| [WORKDONE.md](WORKDONE.md) | Everything built so far, explained simply: the flow, the phases, problems and fixes, a glossary |
+| [reports/phase2_vision_benchmark.md](reports/phase2_vision_benchmark.md) | Full Phase 2 benchmark results |
 
 ---
 
-## Phase 1 – Streaming Ingestion & VAD
+## Quick start
 
-### What it does
-
-```
-Browser                                         Backend (FastAPI + asyncio, one Session per socket)
-───────                                         ─────────────────────────────────────────────────
-getUserMedia ─┬─ mic ─ AudioWorklet ─ 16 kHz int16, 512-sample (32 ms) chunks ─┐
-              │                                                                 │  one WebSocket
-              └─ cam ─ <video> ─ canvas ─ JPEG @ 5 fps (skipped under backpressure) ┤  binary frames:
-                                                                                │  [kind|seq|ts|payload]
-                                                                                ▼
-                                    receive loop ── demux ──┬─► AudioStream queue (bounded, 2 s)
-                                                            │       └─► re-chunk ─► Silero VAD (ONNX)
-                                                            │               └─► VADSegmenter ─► speech_start / speech_end
-                                                            └─► VideoStream queue (bounded, 2 frames, latest wins)
-                                                                    └─► OpenCV JPEG decode (thread pool)
-                                    sender task ◄── bounded outbox ◄── events, 10 Hz VAD level, 1 Hz stats
-```
-
-* **One WebSocket, two kinds of frames.** Binary frames carry media with a 13-byte header
-  (`kind u8 | seq u32 | client_ts f64`, see [backend/streaming/protocol.py](backend/streaming/protocol.py)).
-  Text frames carry JSON control messages and events.
-* **Audio is never buffered on the client.** The AudioWorklet emits each 32 ms chunk as soon as it is full.
-  The browser resamples to 16 kHz if it can; otherwise (Firefox) the worklet downsamples.
-* **Video never delays audio.** A frame is skipped when the socket has more than 256 KB unsent or a JPEG
-  encode is still in progress. On the server, the video queue keeps only the newest frames.
-* **Bounded everything.** Audio queue (2 s), video queue (2 frames), and outbound queue (256 msgs) all have caps.
-  When one overflows, the oldest item is dropped and counted, so latency can never grow without limit.
-  Meter messages are shed before events.
-* **VAD.** This uses Silero VAD v5 through ONNX Runtime, without PyTorch. The model is shared across
-  connections, and each connection keeps its own recurrent state. A hysteresis state machine
-  ([backend/ingestion/vad.py](backend/ingestion/vad.py)) needs 160 ms of speech to confirm a start and
-  400 ms of silence to confirm an end. Each segment keeps 300 ms of pre-roll so the first syllable is not lost.
-  The full segment audio is kept for ASR in Phase 3.
-* **VAD runs inline on the event loop.** It costs about 0.09 ms per 32 ms chunk, which is less than the
-  ~0.13 ms of handing it to a thread pool. A backlog is processed in batches of at most 16 chunks,
-  with a yield between batches.
-* **Timing is built in.** Every event carries the client capture timestamp of the chunk that triggered it.
-  The browser computes `now - trigger_client_ts` on its own clock, so the event latency is not affected
-  by clock skew between machines.
-
-### Files
-
-| File | Purpose |
-|---|---|
-| [start.command](start.command), [run.py](run.py) | One-click launcher: start server, open Chrome, auto-stop when the tab closes |
-| [backend/main.py](backend/main.py) | FastAPI app: `/ws`, `/presence`, `/health`, serves `frontend/` |
-| [backend/config.py](backend/config.py) | All settings (env vars / `.env`) |
-| [backend/streaming/protocol.py](backend/streaming/protocol.py) | Binary media frame format |
-| [backend/streaming/websocket_manager.py](backend/streaming/websocket_manager.py) | Per-connection `Session`: tasks, demux, outbound queue, stats |
-| [backend/ingestion/audio_stream.py](backend/ingestion/audio_stream.py) | Re-chunking, bounded audio queue, VAD loop, speech segments |
-| [backend/ingestion/vad.py](backend/ingestion/vad.py) | Silero ONNX wrapper + VAD state machine |
-| [backend/ingestion/video_stream.py](backend/ingestion/video_stream.py) | Bounded latest-frame queue, OpenCV decode |
-| [backend/evaluation/latency.py](backend/evaluation/latency.py) | Rolling timing statistics (mean/p50/p95/min/max) |
-| [frontend/index.html](frontend/index.html), [style.css](frontend/style.css), [app.js](frontend/app.js) | UI, capture, WebSocket client |
-| [frontend/audio-processor.js](frontend/audio-processor.js) | AudioWorklet: mic → 16 kHz int16 chunks |
-| [tools/make_test_audio.py](tools/make_test_audio.py) | Builds the speech fixture (2 utterances) with `say`/`espeak-ng` |
-| [tools/ws_test_client.py](tools/ws_test_client.py) | Headless client: streams a WAV + synthetic frames, prints events and stats |
-| [tests/test_phase1.py](tests/test_phase1.py) | Protocol, state machine, Silero, full WebSocket path |
-
-### Setup
-
-Requires Python 3.11+ (developed on 3.14, macOS arm64).
+You need **Python 3.11+** and **Chrome**. Full guide: [HOW_TO_RUN.md](HOW_TO_RUN.md).
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env          # optional
+# 1. Get the code
+git clone https://github.com/Paandubanoth/real-time-voice-agent.git
+cd real-time-voice-agent
+
+# 2. (optional, for AI descriptions) add your Gemini key
+cp .env.example .env            # Windows: copy .env.example .env
+#    then open .env and set  GEMINI_API_KEY=your-key   (free key: https://aistudio.google.com)
+
+# 3. Start (same command on every system)
+python run.py                   # macOS/Linux: python3 run.py
 ```
 
-The Silero model (~2 MB) downloads to `models/silero_vad.onnx` on first start.
-
-### Run
-
-**Easiest:** double-click `start.command` in Finder, or run `./start.command` in a terminal.
-The first run creates `.venv` and installs the dependencies. After that:
-
-* the server starts and Chrome opens the app;
-* closing the tab stops the server about 5 s later (a reload does not stop it, and neither does an active voice session).
-
-Equivalent commands:
-
-```bash
-python run.py                            # start + open browser + auto-stop when the tab closes
-python run.py --keep-alive               # don't auto-stop
-python -m backend.main                   # plain server only, http://127.0.0.1:8000
-SAVE_SEGMENTS=1 python run.py            # also write each utterance to recordings/*.wav
-```
-
-A browser page cannot start a local program, which is why a launcher is needed. The Python server must run
-because it hosts the VAD model and, from Phase 3, keeps the API keys out of the browser.
-`localhost`/`127.0.0.1` count as a secure context, so camera and mic work without HTTPS.
-
-**UI:** chat-style layout.
-
-* **Left sidebar:** chat history and a *New chat* button. Chats are stored in the browser's localStorage.
-* **Centre:** each utterance appears as a voice-message bubble with its waveform and a ▶ button that plays exactly
-  the audio the server received.
-* **Bottom:** a **Start** button turns the camera and mic on; it changes to **Stop** while recording. Nothing is captured until you press Start, and every launch with `start.command` opens a fresh chat.
-* **Right panel:** live camera with stats. Toggle it with the icon at the top right.
-
-### Test
-
-```bash
-pytest -q                                              # 14 tests, ~2 s
-python tools/ws_test_client.py tests/fixtures/speech_sample.wav --expect 2   # needs the server running
-python tools/make_test_audio.py                        # regenerate the fixture (optional)
-```
-
-### What you should see
-
-Browser:
-1. The camera pill turns green and the preview is live. *Frames captured / sent / decoded on server* count up at about 5 per second.
-2. The microphone pill shows `live · 16000 Hz → 16 kHz` (or `48000 Hz → 16 kHz` on Firefox).
-3. The WebSocket pill shows `connected`. The pipeline pill shows `listening`, and the RTT tile shows a few ms.
-4. While you speak, the VAD meter rises above the yellow threshold line and the dot turns pink.
-   About 160 ms after you start, a "You – speaking…" entry appears.
-5. About 400 ms after you stop, the entry finalises with the segment duration and timings.
-   *End-of-speech delay* shows ~384 ms (the silence hangover). *VAD event latency* shows the pipeline cost on top of that.
-6. Click **Stop**, then **Start** again. The session restarts cleanly. If you kill the server while running,
-   the client reconnects with exponential backoff once the server is back.
-
-Headless client (actual output on an M-series MacBook, localhost, real-time pacing):
-
-```
-  vad.speech_start  boundary=   1024ms delay= 160ms server_lag=0.61ms event_latency=1.9ms
-  vad.speech_end    boundary=   3424ms delay= 384ms server_lag=1.09ms event_latency=2.6ms duration=2400ms
-  vad.speech_start  boundary=   4800ms delay= 160ms server_lag=0.45ms event_latency=1.4ms
-  vad.speech_end    boundary=   7008ms delay= 384ms server_lag=1.21ms event_latency=2.9ms duration=2208ms
-Detected 2 speech segment(s), 46 video frames sent.
-VAD event latency (chunk sent -> event received): mean 2.2 ms, max 2.9 ms
-```
-
-The server stats JSON printed after these lines reported the following:
-
-* Audio: 286 chunks in, 286 processed, 0 dropped.
-* Video: 46 frames received, 46 decoded, 0 dropped.
-* `vad_infer_ms`: p50 0.80, p95 1.12.
-* `frame_decode_ms`: p50 1.19, p95 1.83.
-
-### Phase 1 measurements and what they mean
-
-| Metric | Measured | Notes |
-|---|---|---|
-| Silero inference per 32 ms chunk | 0.09 ms (tight loop), 0.8 ms p50 when paced in real time | Paced runs are slower because the CPU idles between chunks and caches go cold. Either way it is < 4 % of the chunk duration. |
-| Server lag (packet arrival → event sent) | 0.4–1.2 ms | |
-| Event latency (chunk sent → event received, localhost) | 1.4–2.9 ms | Excludes the network. Over Wi-Fi, add RTT/2. |
-| Speech-start confirmation | 160 ms | `VAD_MIN_SPEECH_MS`. A deliberate trade-off that filters clicks and coughs. |
-| End-of-speech confirmation | 384 ms | `VAD_MIN_SILENCE_MS` (400 ms rounded to 12 frames). |
-
-**Important for Phase 3.** The end-of-speech hangover is the largest fixed delay in the pipeline. Two ways to count TTFAB:
-
-* **From the confirmed end of speech.** The hangover is not counted, which is the usual industry convention.
-* **From the true end of speech** (`boundary_ms`). The hangover is counted.
-
-Both timestamps are recorded so both numbers can be reported. Lowering `VAD_MIN_SILENCE_MS` to 250–300 ms
-reduces the delay, but people pausing mid-sentence will get cut off more often.
-
-### Known limitations (Phase 1)
-
-* The mic uses browser `echoCancellation`, which Phase 4 relies on to avoid self-interruption. Speakers that
-  are too loud can still leak the assistant's voice into the mic. Headphones are recommended for the demo.
-* The Firefox fallback downsamples with a box filter, which is a weaker anti-alias filter than Chrome's resampler.
-  This is fine for VAD and ASR, but Chrome/Edge are the primary targets.
-* The Docker setup will be added with the final deliverables.
+* The **first run** sets everything up by itself (creates `.venv`, installs libraries, downloads the speech model).
+  It takes a few minutes, once.
+* Chrome opens the app. Press **Start** and allow the camera and microphone.
+* **Close the tab** and the server stops by itself about 5 seconds later.
+* Shortcuts: `./start.command` (macOS/Linux) or double-click `start.bat` (Windows).
 
 ---
 
-## Phase 2 – Dynamic Visual Buffering & Token Optimization
-
-### What it does
+## How it works (big picture)
 
 ```
-browser camera ──(fps set by server: 8 changing / 4 normal / 2 idle)──► JPEG over WebSocket
-                                                                            │
-server: decode (OpenCV) ─► FrameAnalyzer ─► KeyframeSelector ──skip──► counted by reason
-          ~1.9 ms           ~0.3–1.3 ms       │                         (redundant, motion,
-                                              │                          settling, dark, reverted)
-                                              └─keyframe─► VisualMemory ─► vision model (1 call in flight,
-                                                            (6 keyframes,     newest wins, ≥1 s apart)
-                                                             objects seen,        │
-                                                             change log)  ◄───────┘ scene description (JSON)
-                                                                 │
-                                                                 └─► context_text(): ~300–900 chars for the LLM (Phase 3)
+ BROWSER (frontend/)                                    SERVER (backend/, Python FastAPI)
+ ───────────────────                                    ─────────────────────────────────
+ Microphone ─► 16 kHz audio, 32 ms chunks ─┐            ┌─► Speech detection (Silero VAD)
+                                           ├─ one ─────►┤      → "you started / stopped speaking"
+ Webcam ─► JPEG frames (8 / 4 / 2 fps) ────┘ WebSocket  └─► Frame filter (OpenCV)
+                                                               → only real scene changes = "keyframes"
+                                                               → Gemini describes each keyframe
+                                                               → visual memory (what is seen, what changed)
+ Chat UI ◄─────── events + live stats ◄─────────────────────────┘
 ```
 
-1. **Frame resizing and comparison.** Each frame is shrunk to 160 px and blurred to remove noise. It is then compared with
-   the **last keyframe**, not just the previous frame, so a slow drift still adds up to a change. Two measures are used:
-   * the *fraction of changed pixels*, with brightness normalised so auto-exposure doesn't count;
-   * the *H-S colour histogram distance* (Bhattacharyya), which ignores brightness, so lighting flicker doesn't count.
-2. **Scene-change detection.** When either measure passes its threshold, the selector waits until frame-to-frame
-   motion stays low for 400 ms. It then keeps the **sharpest settled frame** (Laplacian variance), so the model never
-   sees a blurry hand in mid-motion.
-   * If the view returns to the old keyframe (a hand just passed through), nothing is sent.
-   * If motion never stops, the sharpest frame is taken after 2 s.
-3. **Redundant-frame filtering.** Frames that look like the current keyframe are skipped, and so are dark or covered-lens
-   frames and frames in mid-motion. Every skip is counted by reason.
-4. **Dynamic sampling.** The server sends `video.config` messages and the browser changes its capture rate:
-   8 fps while the scene changes, 4 fps normally, 2 fps after 4 s of no change.
-5. **Fresh context when you speak.** When the VAD hears you start talking, the newest frame is re-checked with
-   lower thresholds. A small change produces a new keyframe; otherwise the current one is marked "verified". The
-   description is then up to date by the time you finish your question (demo scenario 2).
-6. **Visual context extraction.** Keyframes go to a vision-language model: **Google Gemini** (`google-genai` SDK,
-   default `gemini-3.5-flash-lite`), or Claude (`anthropic` SDK) as an alternative. It uses structured output
-   (a JSON schema with `summary`, `objects`, `main_object`, `activity`, `visible_text`) and minimal thinking for
-   speed. The previous objects are passed along so names stay
-   consistent.
-7. **Compact visual memory and context optimization.** The memory holds the current scene, an object registry with
-   first and last seen times (for "the object I showed earlier"), and a change log ("appeared: laptop · disappeared:
-   water bottle"). `context_text()` turns it into a few hundred characters of text, whose size stays bounded however
-   long the session runs.
+* **Why a server?** API keys must stay secret (never in browser code), and the AI tools run in Python.
+* **Why WebSocket?** It stays open like a phone call, so audio and video can flow continuously both ways.
+* **Why filter frames?** Sending every frame to the AI would be slow and expensive. We send only about 5 % of frames.
 
-The **"What the assistant sees"** card in the right panel shows the live description, the object chips, recent
-keyframes (yellow border = being described, green = described) and **Show the text context sent to the AI**.
-In the chat, a small scene card appears each time the view changes.
+---
 
-### Enabling scene descriptions (optional)
+## Phase 1: Streaming ingestion and speech detection
 
-Everything above except the descriptions works **without an API key**. To turn the descriptions on:
+**Goal:** get the mic and camera to the server in real time, and detect exactly when the user speaks.
 
-```bash
-cp .env.example .env        # if you have not already
-# edit .env and set:
-#   VLM_PROVIDER=gemini
-#   GEMINI_API_KEY=<your key from Google AI Studio>
-./start.command
+1. **Audio:** the browser converts the mic sound to 16 kHz numbers and sends a chunk every **32 ms**
+   (512 samples, the size the VAD model needs).
+2. **Video:** the browser compresses camera frames to JPEG. If the network is busy, it skips a frame instead of
+   building up a delay.
+3. **One WebSocket for both:** each binary message starts with a small 13-byte header saying *audio or video*,
+   a *sequence number* and the *capture time*.
+4. **Bounded queues on the server:** audio (max ~2 s) and video (max 2 frames, newest wins). Delay can never grow
+   without limit, and every dropped item is counted.
+5. **Speech detection (VAD):** the **Silero VAD** model scores each 32 ms chunk from 0 to 1 ("is this speech?").
+   A state machine turns the scores into clean events:
+
+   | Rule | Value | Why |
+   |---|---|---|
+   | Speech score to start | > 0.5 | Counts as speech |
+   | Score to stop | < 0.35 | Lower than start (hysteresis), so it doesn't flicker |
+   | Speech needed to confirm a start | 160 ms | Ignores coughs and clicks |
+   | Silence needed to confirm the end | 400 ms | Short pauses between words don't end your sentence |
+   | Audio kept from before the start | 300 ms | The first word isn't cut off |
+
+6. **Honest latency measurement:** each event carries the browser's own capture time back, so the browser measures
+   the delay on **one clock**, with no error from clocks on different machines.
+
+---
+
+## Phase 2: Smart frame filtering and visual memory
+
+**Goal:** give the AI an up-to-date picture of the scene while sending as few images as possible.
+
+```
+camera frame ─► decode (~2 ms) ─► analyse (~1.4 ms) ─► keyframe?
+                                                        ├─ no (~95 %): skipped, reason counted
+                                                        └─ yes: resize to 512 px ─► Gemini (~1.5 s, in background)
+                                                                                     ─► JSON description
+                                                                                     ─► visual memory ─► short text context
 ```
 
-The model is `GEMINI_MODEL` (default `gemini-3.5-flash-lite`, measured at about 1–2.4 s per keyframe and correct
-on the test frames). To use Claude instead, set `VLM_PROVIDER=anthropic` and `ANTHROPIC_API_KEY`. Each keyframe
-costs one vision request: one 512 px image plus a short JSON reply. Keyframes only happen when the scene changes, and are capped by
-`VLM_MIN_INTERVAL_S`. The key stays on the server and is never sent to the browser.
+1. **Cheap analysis:** each frame is shrunk to 160 px, blurred and compared with the last keyframe, using
+   *pixel change* (layout changed?) and a *colour histogram* (new things appeared?). Brightness is cancelled out,
+   so lighting changes don't count.
+2. **Keyframe selection:** when the scene changes, wait until it is **still for 0.4 s**, then keep the **sharpest**
+   frame. A hand passing through, lighting flicker or a covered lens does **not** create a keyframe.
+3. **Dynamic frame rate:** the server tells the browser to send **8 fps** while things change, **4 fps** normally,
+   and **2 fps** after 4 s of no change.
+4. **Fresh view when you speak:** when you start talking, the current frame is re-checked more sensitively, so the
+   view is up to date by the time you finish your question.
+5. **AI description (Gemini `gemini-3.5-flash-lite`):** each keyframe gets a fixed JSON answer: summary, objects,
+   main object, activity and visible text. At most 1 call per second, and the newest keyframe wins. Errors never
+   crash the app, and without a key everything else still works.
+6. **Visual memory:** the current view, every object seen (with times) and a change log ("appeared: laptop ·
+   disappeared: bottle"). It becomes a **short text** that the Phase 3 AI will read, which is much cheaper than
+   sending images again.
 
-### Files
+**On screen:** the right panel shows **What the assistant sees** (description, object chips, keyframe thumbnails,
+*Show the text context sent to the AI*) and **Vision pipeline** (frames filtered, fps, timings, tokens). A small scene
+card appears in the chat whenever something changes.
 
-| File | Purpose |
+---
+
+## Results (all measured, nothing estimated by hand)
+
+**Phase 1** (test client, localhost)
+
+| What | Result |
 |---|---|
-| [backend/vision/frame_processor.py](backend/vision/frame_processor.py) | `FrameAnalyzer` (resize, blur, histogram, sharpness) and the `KeyframeSelector` state machine |
-| [backend/vision/visual_buffer.py](backend/vision/visual_buffer.py) | `VisualMemory`: keyframes, object registry, change log, `context_text()` |
-| [backend/vision/describer.py](backend/vision/describer.py) | Vision-language model clients (Gemini, Claude; structured JSON output) |
-| [backend/vision/vision_pipeline.py](backend/vision/vision_pipeline.py) | Per-session orchestration, fps hints, one-in-flight model worker, metrics |
-| [backend/evaluation/synthetic_video.py](backend/evaluation/synthetic_video.py) | Synthetic webcam footage with ground truth (noise, jitter, flicker, hand, swaps, covered lens) |
-| [tools/vision_benchmark.py](tools/vision_benchmark.py) | Benchmark: writes [reports/phase2_vision_benchmark.md](reports/phase2_vision_benchmark.md) |
-| [tests/test_phase2.py](tests/test_phase2.py) | 15 tests: analysis, selection, refresh, fps, memory, model worker, WebSocket path |
+| Audio chunks processed | 286 / 286 (0 lost) |
+| VAD time per 32 ms chunk | about 1 ms |
+| Speech event reaching the browser | 1–5 ms |
+| End-of-speech confirmation | 384 ms (by design: the 400 ms silence rule) |
 
-### Test
+**Phase 2: synthetic test video** (24 s scripted scene with known answers, 10 runs with random camera noise)
+
+| What | Result |
+|---|---|
+| Real scene changes caught | **40 / 40 (100 %)** |
+| Wrong keyframes (flicker, passing hand, covered lens) | **0** |
+| Frames filtered (not sent to AI) | **97.9 %** |
+| Change → keyframe delay | 0.49 s average |
+| Frames sent with dynamic fps vs fixed 8 fps | **56 %** |
+| Image tokens: every frame → keyframes only | 787 k → 10 k (**−98.7 %**) |
+
+**Phase 2: real webcam in Chrome, with Gemini**
+
+| What | Result |
+|---|---|
+| Frames analysed → keyframes | 134 → 7 (**94.8 % filtered**) |
+| Gemini calls / failures | 7 / 0 |
+| Gemini response time (p50) | **1.55 s** (runs in the background, not while you wait) |
+| Image tokens | 54,940 → 1,834 (**−96.7 %**) |
+| Server time per frame (decode + analysis) | about 2.0 ms + 1.4 ms |
+
+---
+
+## Tests
 
 ```bash
-pytest -q                                   # 29 tests (Phase 1 + 2), ~20 s
-python tools/vision_benchmark.py            # filter benchmark, writes reports/phase2_vision_benchmark.md
-python tools/vision_benchmark.py --vlm-images photos/   # + model accuracy on your photos (needs API key)
+# macOS/Linux                                   # Windows: use .venv\Scripts\python instead
+.venv/bin/python -m pytest -q                   # 29 automatic tests (Phase 1 + 2), ~20 s
+.venv/bin/python tools/vision_benchmark.py      # Phase 2 benchmark → reports/phase2_vision_benchmark.md
+.venv/bin/python tools/ws_test_client.py tests/fixtures/speech_sample.wav --expect 2   # robot user (server must be running)
 ```
 
-For `--vlm-images`, take a few photos with your phone and name them `<label>_<n>.jpg`, for example
-`laptop_1.jpg`, `phone_1.jpg` or `water-bottle_1.jpg`. A photo counts as correct when the model lists that label.
+**Try it in the browser** (start the app, then press **Start**):
 
-**In the browser** (`./start.command`, then press **Start**):
+1. **Talk:** the top pill changes from *Listening* to *You're speaking*. When you stop, a voice bubble with a
+   waveform and ▶ play button appears, showing "end detected after ~384 ms silence".
+2. **Hold still:** *Vision pipeline → Capture rate* drops to **2 fps**, and the filter bar climbs above 90 %.
+3. **Show an object** and hold it still: within about 0.5 s a keyframe appears. About 1.5 s later the description,
+   object chips and a chat scene card appear.
+4. **Wave your hand** across the camera: **no** new keyframe.
+5. **Cover the lens:** counted as *dark*, with no keyframe.
+6. **Swap objects:** one new keyframe, and the card says "appeared: … · disappeared: …".
+7. Click **Show the text context sent to the AI** to see exactly what the Phase 3 AI will read.
 
-1. Hold still. *Vision pipeline → Capture rate* drops to **2 fps** after about 4 s, and the filter bar climbs above 90 %.
-2. Show a water bottle and hold it still. Within about half a second a new keyframe appears in the strip.
-   With an API key, the description and object chips update and a scene card appears in the chat.
-3. Wave your hand across the camera and take it away. The keyframe count does **not** go up (`reverted`).
-4. Cover the lens. Frames are counted as *dark* and no keyframe is made.
-5. Swap the bottle for a laptop. You get one new keyframe, and the chat card says
-   "appeared: laptop · disappeared: water bottle".
-6. Click **Show the text context sent to the AI**. The text lists the current view and, under *SEEN EARLIER*, the water bottle.
+---
 
-### Results (measured, synthetic footage, 10 seeds; full table in [reports/phase2_vision_benchmark.md](reports/phase2_vision_benchmark.md))
+## Project structure
 
-| Metric | Fixed 8 fps | Dynamic sampling |
-|---|---|---|
-| Frames sent by the browser | 1920 | **1074 (56 %)** |
-| Frames filtered (not sent to the model) | **97.9 %** | 96.3 % |
-| Real scene changes caught (recall) | **40 / 40 (100 %)** | 40 / 40 (100 %) |
-| False keyframes / keyframes from flicker, passing hand, covered lens | **0 / 0** | 0 / 0 |
-| Keyframes not taken mid-motion | 40 / 40 | 40 / 40 |
-| Change → keyframe delay, mean / p95 | 0.49 s / 0.62 s | 0.55 s / 0.62 s |
-| Analysis per frame p50 / p95 | 0.33 / 0.38 ms | 0.34 / 0.38 ms |
-| Est. image tokens: every frame vs keyframes only | 787 k → 10 k (−98.7 %) | 440 k → 10 k (−97.6 %) |
+```
+run.py                      one-command launcher (setup + server + browser + auto-stop)
+start.command / start.bat   shortcuts for macOS/Linux / Windows
+requirements.txt            Python libraries      .env.example   settings template (copy to .env)
+frontend/
+  index.html, style.css     chat-style page
+  app.js                    mic/camera capture, WebSocket, chat history, live stats
+  audio-processor.js        mic → 16 kHz 32 ms chunks (AudioWorklet)
+backend/
+  main.py                   FastAPI server: /ws, /presence, /health, serves the page
+  config.py                 all settings (read from .env)
+  streaming/                protocol.py (message format), websocket_manager.py (one Session per user)
+  ingestion/                audio_stream.py, video_stream.py, vad.py (Silero + state machine)
+  vision/                   frame_processor.py (filter), vision_pipeline.py, describer.py (Gemini/Claude),
+                            visual_buffer.py (visual memory)
+  evaluation/               latency.py (timing stats), synthetic_video.py (test video with known answers)
+tools/                      test client, test-audio maker, vision benchmark
+tests/                      test_phase1.py (14 tests), test_phase2.py (15 tests)
+reports/                    benchmark results
+```
 
-A live run through the real server, streaming the same footage in real time over the WebSocket, measured
-decode p50 1.9 ms, analysis p50 1.3 ms and **arrival → decision p50 3.4 ms** (p95 4.5 ms). It also caught 4 keyframes
-for 4 changes and filtered 96 % of frames.
+---
 
-**Not yet measured:** the vision model's accuracy and latency on real images. That needs an API key and runs with
-`--vlm-images`. The token comparison is against sending every frame. A smarter baseline (one image per question)
-would show smaller savings. Phase 3 reports the real per-turn token use.
+## Settings and API keys
 
-### Known limitations (Phase 2)
+* All settings live in **`.env`** (copy it from `.env.example`). The comments in that file explain every setting.
+* The **API key stays on the server only**. It is never sent to the browser, and `.gitignore` keeps `.env` out of Git.
+* AI provider: **Gemini** (default) or Claude as an alternative (`VLM_PROVIDER=anthropic` + `ANTHROPIC_API_KEY`).
+* **Setup:** the assignment allows a "Docker-based **or** scripted setup". We use the scripted setup (`run.py`),
+  which works on all three systems.
 
-* The thresholds were tuned on synthetic footage. In a very dim room, real webcam noise can be higher. If you see
-  extra keyframes, raise `VISION_CHANGE_PIXEL_FRAC`; if small objects are missed, lower it.
-* A very small object appearing (for example a coin) may stay below the normal threshold. It is still caught
-  by the lower speech-start refresh threshold when you ask about it.
-* Object names come from the model. They are normalised (lower case, de-duplicated), but synonyms such as
-  "phone" and "smartphone" are not merged yet.
+---
+
+## Known limitations (so far)
+
+* **Use headphones** for the demo. Loud speakers can leak the assistant's voice back into the mic. This matters
+  from Phase 3 on.
+* The frame-filter thresholds were tuned on synthetic video. In a very dark room, if you see extra keyframes, raise
+  `VISION_CHANGE_PIXEL_FRAC` in `.env`; if small objects are missed, lower it.
+* A very small object (like a coin) may not trigger a keyframe on its own. It is still caught by the more
+  sensitive re-check when you start speaking.
+* Object names come from the AI, and synonyms ("phone" / "smartphone") are not merged yet.
+* Tested on macOS (Python 3.14). Windows and Linux use the same Python code, but haven't been tried on a real
+  machine yet.
