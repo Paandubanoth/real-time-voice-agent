@@ -3,13 +3,15 @@
 Binary WebSocket frames carry media:
 
     offset  size  type      field
-    0       1     uint8     kind       (1 = audio, 2 = video)
-    1       4     uint32 LE seq        (per-kind sequence number, starts at 0)
-    5       8     float64 LE client_ts (client epoch ms when the media was captured)
+    0       1     uint8     kind       (1 = audio, 2 = video, 3 = assistant voice)
+    1       4     uint32 LE seq        (audio/video: per-kind sequence number; voice: turn id)
+    5       8     float64 LE client_ts (audio/video: client epoch ms of capture; voice: server epoch ms of send)
     13      ...   bytes     payload
 
-    audio payload: mono 16 kHz PCM, int16 little-endian
-    video payload: one JPEG image
+    audio payload: mono 16 kHz PCM, int16 little-endian           (browser -> server)
+    video payload: one JPEG image                                  (browser -> server)
+    voice payload: mono PCM int16 LE at the TTS sample rate        (server -> browser)
+                   The turn id lets the browser drop audio from a cancelled answer.
 
 Text frames carry JSON control messages / events: {"type": "...", ...}.
 """
@@ -27,6 +29,7 @@ HEADER_SIZE = HEADER.size  # 13
 class MediaKind(IntEnum):
     AUDIO = 1
     VIDEO = 2
+    VOICE = 3  # server -> browser only
 
 
 class ProtocolError(ValueError):

@@ -163,7 +163,10 @@ def test_websocket_end_to_end():
         events, stats, got_pong = [], None, False
         deadline = time.time() + 10
         while time.time() < deadline and not (len(events) >= 4 and stats and got_pong):
-            msg = json.loads(ws.receive_text())
+            raw_msg = ws.receive()
+            if raw_msg.get("text") is None:
+                continue  # binary assistant voice (Phase 3) – not part of this test
+            msg = json.loads(raw_msg["text"])
             if msg["type"].startswith("vad."):
                 events.append(msg)
             elif msg["type"] == "stats" and msg["audio"]["chunks_processed"] >= len(pcm) // 512:

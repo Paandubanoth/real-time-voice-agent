@@ -95,7 +95,9 @@ def open_browser(url: str) -> None:
 
 
 def open_when_ready(url: str) -> None:
-    for _ in range(100):
+    for i in range(3000):  # up to 10 min: the very first start downloads the speech models
+        if i == 50:
+            print("Starting… (the first start downloads speech models, ~110 MB – this can take a few minutes)")
         if server_running(url):
             print(f"\n  ➜  App running at {url}\n")
             open_browser(f"{url}/?new=1")

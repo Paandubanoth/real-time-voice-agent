@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.config import settings
 from backend.ingestion.vad import SileroModel
+from backend.intelligence import load_intelligence
 from backend.streaming.websocket_manager import Session
 from backend.vision.describer import build_describer
 
@@ -38,6 +39,8 @@ async def lifespan(app: FastAPI):
     app.state.vad_model = SileroModel(settings.vad.model_path)
     # One vision-model client per process (None when no API key is configured).
     app.state.describer = build_describer(settings.vision)
+    # Phase 3: speech recognition, answer model and voice (first run downloads ~110 MB of models).
+    app.state.intelligence = await asyncio.to_thread(load_intelligence, settings)
     app.state.active_sessions = 0
     app.state.open_pages = 0
     app.state.pages_changed = asyncio.Event()
@@ -81,6 +84,9 @@ async def health() -> dict:
         "app": "real-time-voice-agent",
         "vad_loaded": hasattr(app.state, "vad_model"),
         "vision_model": getattr(getattr(app.state, "describer", None), "name", None),
+        "asr": getattr(getattr(getattr(app.state, "intelligence", None), "asr", None), "name", None),
+        "llm": getattr(getattr(getattr(app.state, "intelligence", None), "llm", None), "name", None),
+        "tts": getattr(getattr(getattr(app.state, "intelligence", None), "tts", None), "name", None),
         "active_sessions": getattr(app.state, "active_sessions", 0),
         "open_pages": getattr(app.state, "open_pages", 0),
     }
@@ -88,7 +94,7 @@ async def health() -> dict:
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
-    session = Session(ws, app.state.vad_model, settings, app.state.describer)
+    session = Session(ws, app.state.vad_model, settings, app.state.describer, app.state.intelligence)
     app.state.active_sessions += 1
     app.state.pages_changed.set()
     try:

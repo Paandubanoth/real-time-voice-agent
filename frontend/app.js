@@ -10,6 +10,7 @@
 
 const KIND_AUDIO = 1;
 const KIND_VIDEO = 2;
+const KIND_VOICE = 3; // server -> browser: assistant speech, seq = turn id
 const HEADER_BYTES = 13;
 
 const CONFIG = {
@@ -34,6 +35,9 @@ const $ = (id) => document.getElementById(id);
 const ui = {
   app: $("app"), chatList: $("chat-list"), newChat: $("new-chat"), chatTitle: $("chat-title"),
   thread: $("thread"), messages: $("messages"), welcome: $("welcome"), tplUser: $("tpl-user-msg"),
+  tplAssistant: $("tpl-assistant-msg"), ttfab: $("m-ttfab"), audible: $("m-audible"),
+  asStatus: $("as-status"), asCount: $("as-count"), asTtfab: $("as-ttfab"), asAudible: $("as-audible"),
+  asLlm: $("as-llm"), asSpec: $("as-spec"), asAsr: $("as-asr"), asModel: $("as-model"), asVoice: $("as-voice"),
   serverDot: $("server-dot"), serverLabel: $("server-label"),
   ws: $("ws-status"), pipeline: $("pipeline-status"), cam: $("cam-status"), mic: $("mic-status"),
   liveBadge: $("live-badge"), video: $("preview"), videoEmpty: $("video-empty"),
@@ -76,6 +80,9 @@ const state = {
   visionModel: null,
   sceneTs: 0,
   audioUrls: new Map(), // message id -> blob URL (memory only, not persisted)
+  turns: new Map(), // turn id -> { m, el, utt, ttfab, audible, ... } (Phase 3 answers)
+  speechEnds: new Map(), // utterance id -> vad.speech_end message (start point for TTFAB)
+  sceneCardShown: false, // one scene card per session; later changes are reported with the next answer
 };
 
 // ================================================================== chat store
@@ -192,6 +199,12 @@ function renderMessage(m) {
     el.querySelector(".ch").textContent = m.meta || "";
     return el;
   }
+  if (m.role === "assistant") {
+    const el = ui.tplAssistant.content.firstElementChild.cloneNode(true);
+    el.dataset.id = m.id;
+    fillAssistant(el, m);
+    return el;
+  }
   if (m.role === "system" || m.role === "error") {
     const el = document.createElement("div");
     el.className = `msg ${m.role}`;
@@ -215,6 +228,17 @@ function fillVoice(el, m) {
   el.querySelector(".voice-len").textContent = m.durationMs ? fmtDuration(m.durationMs) : "…";
   el.querySelector(".msg-text").textContent = m.text || "";
   el.querySelector(".msg-meta").textContent = m.meta || "";
+  const play = el.querySelector(".play");
+  const url = state.audioUrls.get(m.id);
+  play.hidden = !url;
+  play.onclick = url ? () => new Audio(url).play() : null;
+}
+
+function fillAssistant(el, m) {
+  el.querySelector(".answer").textContent = m.text || "";
+  el.querySelector(".changed").textContent = m.changed ? `Changed since your last question: ${m.changed}` : "";
+  el.querySelector(".msg-meta").textContent = m.meta || "";
+  el.classList.toggle("cancelled", !!m.cancelled);
   const play = el.querySelector(".play");
   const url = state.audioUrls.get(m.id);
   play.hidden = !url;
@@ -287,15 +311,86 @@ function extractSegment(fromChunk, toChunk) {
     peak = Math.max(peak, rms);
   }
 
+  return { url: wavUrl(pcm, CONFIG.sampleRate), wave: wave.map((v) => +(v / peak).toFixed(2)) };
+}
+
+function wavUrl(pcm, rate) {
   const header = new DataView(new ArrayBuffer(44));
   const w = (o, s) => [...s].forEach((ch, i) => header.setUint8(o + i, ch.charCodeAt(0)));
   w(0, "RIFF"); header.setUint32(4, 36 + pcm.byteLength, true); w(8, "WAVE"); w(12, "fmt ");
   header.setUint32(16, 16, true); header.setUint16(20, 1, true); header.setUint16(22, 1, true);
-  header.setUint32(24, CONFIG.sampleRate, true); header.setUint32(28, CONFIG.sampleRate * 2, true);
+  header.setUint32(24, rate, true); header.setUint32(28, rate * 2, true);
   header.setUint16(32, 2, true); header.setUint16(34, 16, true); w(36, "data"); header.setUint32(40, pcm.byteLength, true);
-  const url = URL.createObjectURL(new Blob([header, pcm], { type: "audio/wav" }));
-  return { url, wave: wave.map((v) => +(v / peak).toFixed(2)) };
+  return URL.createObjectURL(new Blob([header, pcm], { type: "audio/wav" }));
 }
+
+// ================================================================== answer playback (Phase 3)
+// Voice chunks arrive while the answer is still being generated. Each chunk is scheduled
+// right after the previous one, so playback is gap-free and starts with the first chunk.
+// Audio whose turn id is not the current turn is ignored (a cancelled/replaced answer).
+const player = {
+  ctx: null,
+  turn: null,
+  rate: 22050,
+  nextTime: 0,
+  sources: new Set(),
+  chunks: [],
+  onIdle: null,
+  init() {
+    if (!this.ctx) this.ctx = new AudioContext({ latencyHint: "interactive" });
+    this.ctx.resume().catch(() => {});
+  },
+  begin(turn, rate) {
+    this.stopAll();
+    this.turn = turn;
+    this.rate = rate || 22050;
+    this.chunks = [];
+  },
+  // Returns timing info for the first chunk of a turn, else null.
+  push(turn, buf, arrivedAt) {
+    if (!this.ctx || turn !== this.turn) return null;
+    const pcm = new Int16Array(buf);
+    this.chunks.push(pcm);
+    const f = new Float32Array(pcm.length);
+    for (let i = 0; i < pcm.length; i++) f[i] = pcm[i] / 32768;
+    const audio = this.ctx.createBuffer(1, f.length, this.rate);
+    audio.copyToChannel(f, 0);
+    const src = this.ctx.createBufferSource();
+    src.buffer = audio;
+    src.connect(this.ctx.destination);
+    const now = this.ctx.currentTime;
+    const first = this.chunks.length === 1;
+    const at = Math.max(now + 0.005, this.nextTime);
+    src.start(at);
+    this.nextTime = at + audio.duration;
+    this.sources.add(src);
+    src.onended = () => {
+      this.sources.delete(src);
+      if (!this.sources.size) this.onIdle?.(this.turn);
+    };
+    if (!first) return null;
+    const out = this.ctx.outputLatency || this.ctx.baseLatency || 0;
+    return { audibleAt: arrivedAt + (at - now + out) * 1000, outputLatencyMs: out * 1000 };
+  },
+  stopAll() {
+    for (const s of this.sources) { try { s.onended = null; s.stop(); } catch { /* already stopped */ } }
+    this.sources.clear();
+    this.nextTime = 0;
+  },
+  wav() {
+    const n = this.chunks.reduce((a, c) => a + c.length, 0);
+    if (!n) return null;
+    const pcm = new Int16Array(n);
+    let o = 0;
+    for (const c of this.chunks) { pcm.set(c, o); o += c.length; }
+    return wavUrl(pcm, this.rate);
+  },
+  async close() {
+    this.stopAll();
+    await this.ctx?.close().catch(() => {});
+    this.ctx = null;
+  },
+};
 
 // ================================================================== presence (auto-shutdown + server status)
 function connectPresence() {
@@ -452,7 +547,10 @@ function connect() {
     });
     announceChat();
   };
-  ws.onmessage = (e) => { if (typeof e.data === "string") handleMessage(JSON.parse(e.data)); };
+  ws.onmessage = (e) => {
+    if (typeof e.data === "string") handleMessage(JSON.parse(e.data));
+    else onVoice(e.data);
+  };
   ws.onerror = () => setPill(ui.ws, "Error", "err");
   ws.onclose = () => {
     if (state.ws !== ws) return;
@@ -533,6 +631,53 @@ function handleMessage(msg) {
     case "pong":
       ui.rtt.textContent = fmtMs(Date.now() - msg.client_ts);
       break;
+    case "asr.partial":
+      if (state.liveMsg) {
+        const t = state.liveMsg.querySelector(".msg-text");
+        t.textContent = `${msg.text}…`;
+        t.classList.add("partial");
+      }
+      break;
+    case "turn.start":
+      onTurnStart(msg);
+      break;
+    case "turn.text": {
+      const t = state.turns.get(msg.turn);
+      if (!t) break;
+      t.m.text += msg.delta;
+      t.el.querySelector(".answer").textContent = t.m.text;
+      scrollToBottom();
+      break;
+    }
+    case "turn.done":
+      onTurnDone(msg);
+      break;
+    case "turn.empty":
+      onTurnEmpty(msg);
+      break;
+    case "turn.error": {
+      const t = state.turns.get(msg.turn);
+      if (t) {
+        t.m.text = `Sorry – ${msg.message}`;
+        t.el.classList.remove("streaming");
+        fillAssistant(t.el, t.m);
+        store.save();
+      } else addSystem(msg.message, "error");
+      setStatus("Listening…", "Ask again any time", "listening");
+      break;
+    }
+    case "turn.cancelled": {
+      const t = state.turns.get(msg.turn);
+      if (player.turn === msg.turn) player.stopAll();
+      if (t) {
+        t.m.cancelled = true;
+        t.m.meta = `${t.m.meta || ""} stopped – ${msg.reason === "superseded" ? "you asked something new" : msg.reason}`.trim();
+        t.el.classList.remove("streaming", "speaking");
+        fillAssistant(t.el, t.m);
+        store.save();
+      }
+      break;
+    }
     case "error":
       addSystem(`Server: ${msg.message}`, "error");
       break;
@@ -543,8 +688,9 @@ function onSpeechEnd(msg) {
   const latency = Date.now() - msg.trigger_client_ts;
   ui.vadLat.textContent = fmtMs(latency);
   ui.eos.textContent = fmtMs(msg.detection_delay_ms);
-  setPill(ui.pipeline, "Listening", "ok");
-  setStatus("Got it", "Transcription and spoken answers arrive in Phase 3 – keep talking any time", "listening");
+  setPill(ui.pipeline, "Thinking", "warn");
+  setStatus("Thinking…", "Working on your answer", "listening");
+  state.speechEnds.set(msg.utterance_id, msg);
 
   const startMs = msg.boundary_ms - msg.duration_ms;
   const from = Math.floor((startMs - CONFIG.preRollMs) / CHUNK_MS);
@@ -576,6 +722,117 @@ function onSpeechEnd(msg) {
   scrollToBottom();
 }
 
+function findUserMessage(utteranceId) {
+  const m = store.current().messages.findLast?.((x) => x.role === "user" && x.utteranceId === utteranceId);
+  const el = m && ui.thread.querySelector(`.msg[data-id="${m.id}"]`);
+  return { m, el };
+}
+
+function onTurnStart(msg) {
+  // Show what speech recognition heard on the user's voice bubble.
+  const u = findUserMessage(msg.utterance_id);
+  if (u.m) {
+    u.m.text = msg.question;
+    if (u.el) {
+      const t = u.el.querySelector(".msg-text");
+      t.textContent = msg.question;
+      t.classList.remove("partial");
+    }
+  }
+  const m = {
+    id: `a${msg.turn}-${Date.now().toString(36)}`,
+    role: "assistant",
+    ts: Date.now(),
+    text: "",
+    changed: (msg.changes_since_last || []).join(" · "),
+    meta: "",
+  };
+  store.addMessage(m);
+  const el = renderMessage(m);
+  el.classList.add("streaming");
+  ui.welcome.hidden = true;
+  ui.thread.appendChild(el);
+  state.turns.set(msg.turn, { m, el, utt: msg.utterance_id, image: msg.image_attached, speculative: msg.speculative });
+  player.begin(msg.turn, msg.sample_rate);
+  ui.asStatus.textContent = "answering";
+  renderChatList();
+  scrollToBottom();
+}
+
+function onVoice(buf) {
+  const dv = new DataView(buf);
+  if (buf.byteLength <= HEADER_BYTES || dv.getUint8(0) !== KIND_VOICE) return;
+  const turnId = dv.getUint32(1, true);
+  const arrived = Date.now();
+  const first = player.push(turnId, buf.slice(HEADER_BYTES), arrived);
+  const t = state.turns.get(turnId);
+  if (!t || !first) return;
+  // TTFAB: the browser's own clock for both ends – the capture time of the audio chunk that
+  // confirmed the end of the question, and the arrival of the first answer audio byte.
+  const end = state.speechEnds.get(t.utt);
+  if (end) {
+    t.ttfab = arrived - end.trigger_client_ts;
+    t.audible = first.audibleAt - end.trigger_client_ts;
+    t.fromSpeech = t.ttfab + end.detection_delay_ms;
+    ui.ttfab.textContent = fmtMs(t.ttfab);
+    ui.audible.textContent = fmtMs(t.audible);
+  }
+  t.outputLatency = first.outputLatencyMs;
+  t.el.classList.add("speaking");
+  setPill(ui.pipeline, "Speaking", "ok");
+  setStatus("Speaking…", "You can ask the next question when I'm done", "speaking");
+}
+
+function onTurnDone(msg) {
+  const t = state.turns.get(msg.turn);
+  if (!t) return;
+  t.el.classList.remove("streaming");
+  if (msg.answer && !t.m.text) t.m.text = msg.answer;
+  const parts = [new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })];
+  if (t.ttfab != null) parts.push(`first audio ${fmtMs(t.ttfab)}`, `heard ${fmtMs(t.audible)}`);
+  if (t.image) parts.push("used camera image");
+  t.m.meta = parts.join(" · ");
+  if (player.turn === msg.turn) {
+    const url = player.wav();
+    if (url) state.audioUrls.set(t.m.id, url);
+  }
+  fillAssistant(t.el, t.m);
+  store.save();
+  if (t.ttfab != null) {
+    send({
+      type: "turn.client",
+      turn: msg.turn,
+      ttfab_ms: t.ttfab,
+      first_audible_ms: t.audible,
+      ttfab_from_speech_ms: t.fromSpeech,
+      output_latency_ms: t.outputLatency,
+    });
+  }
+  if (!player.sources.size) onPlaybackIdle(msg.turn);
+}
+
+function onPlaybackIdle(turnId) {
+  const t = state.turns.get(turnId);
+  t?.el.classList.remove("speaking");
+  ui.asStatus.textContent = "idle";
+  if (state.running && wsOpen()) {
+    setPill(ui.pipeline, "Listening", "ok");
+    setStatus("Listening…", "Ask anything about what you show me", "listening");
+  }
+}
+player.onIdle = onPlaybackIdle;
+
+function onTurnEmpty(msg) {
+  const u = findUserMessage(msg.utterance_id);
+  if (u.m) {
+    u.m.text = msg.reason === "echo" ? "(ignored – that was my own voice from the speakers)" : "(no words recognised)";
+    if (u.el) u.el.querySelector(".msg-text").textContent = u.m.text;
+    store.save();
+  }
+  setPill(ui.pipeline, "Listening", "ok");
+  setStatus("Listening…", "I couldn't make out any words – try again", "listening");
+}
+
 function renderStats(s) {
   const a = s.audio, v = s.video, t = s.timings || {};
   ui.aSecs.textContent = `${a.seconds_received} s`;
@@ -605,6 +862,17 @@ function renderStats(s) {
       ui.filterFill.style.width = `${pct}%`;
       ui.filterLabel.textContent = `${pct.toFixed(1)} % of frames filtered · ${vi.keyframes} keyframes / ${vi.analyzed}`;
     }
+  }
+  const as = s.assistant;
+  if (as) {
+    ui.asCount.textContent = as.answered;
+    ui.asTtfab.textContent = fmtPair(t.ttfab_ms);
+    ui.asAudible.textContent = fmtPair(t.first_audible_ms);
+    ui.asLlm.textContent = t.turn_llm_first_token_ms ? fmtMs(t.turn_llm_first_token_ms.p50) : "–";
+    ui.asSpec.textContent = `${as.speculative_used} / ${as.speculative_discarded}`;
+    ui.asAsr.textContent = as.asr ? "on (local)" : "off";
+    ui.asModel.textContent = as.llm ? as.llm.replace("gemini:", "") : "off – no API key";
+    ui.asVoice.textContent = as.tts ? as.tts.replace("piper:", "") : "off";
   }
   if (state.sceneTs) ui.sceneAge.textContent = `updated ${Math.round((Date.now() - state.sceneTs) / 1000)} s ago`;
 }
@@ -643,10 +911,11 @@ function onScene(msg) {
     return c;
   }));
   if (!ui.contextBox.hidden) ui.contextBox.textContent = msg.context;
-  // A compact scene card in the chat, so the conversation shows what the assistant saw when.
-  // Re-checks that found the same objects (e.g. the refresh when you start speaking)
-  // update the panel above but do not add another card.
-  if (!(msg.changes || []).length) return;
+  // One scene card when the session starts ("this is what I see"). Later changes only
+  // update the panel; they are reported in the chat with the next answer instead
+  // ("Changed since your last question: …"), so nothing appears until you ask.
+  if (state.sceneCardShown || !(msg.changes || []).length) return;
+  state.sceneCardShown = true;
   const m = {
     id: `v${kf.id}-${Date.now().toString(36)}`,
     role: "vision",
@@ -684,6 +953,8 @@ function renderClientCounters() {
 async function start() {
   ui.startBtn.disabled = true;
   resetVisionPanel();
+  player.init(); // created inside the click, so the browser allows sound
+  state.sceneCardShown = false;
   ui.startLabel.textContent = "Starting…";
   setStatus("Starting camera and microphone…", "Allow access if your browser asks");
   try {
@@ -729,6 +1000,10 @@ async function stop() {
   state.stream?.getTracks().forEach((t) => t.stop());
   state.stream = state.audioCtx = state.workletNode = null;
   if (state.liveMsg) { state.liveMsg.remove(); state.liveMsg = null; }
+  await player.close();
+  for (const t of state.turns.values()) t.el.classList.remove("streaming", "speaking");
+  state.turns.clear();
+  ui.asStatus.textContent = "idle";
   ui.video.srcObject = null;
   ui.videoEmpty.hidden = false;
   ui.liveBadge.hidden = true;

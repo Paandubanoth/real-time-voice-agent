@@ -1,14 +1,20 @@
-# Runtime
+# Server
 fastapi==0.168.0
 uvicorn[standard]==0.56.0
+websockets==17.4             # WebSocket support (also used by the test/benchmark clients)
+certifi==2026.11.20          # trusted certificates for model downloads
+
+# Audio, video and local AI models
 numpy==2.5.5
-onnxruntime==1.32.0          # runs Silero VAD (ONNX) without PyTorch
-opencv-python-headless==5.1.0.95
-websockets==17.4             # used by tools/ws_test_client.py
-anthropic==2.20.0            # vision-language model (Phase 2) – optional at runtime without a key
+onnxruntime==1.32.0          # runs Silero VAD (Phase 1) and the Piper voice (Phase 3)
+opencv-python-headless==5.1.0.95   # frame analysis (Phase 2)
+sherpa-onnx==2.0.4           # streaming speech recognition (Phase 3)
+piper-tts==1.9.1             # text-to-speech voice (Phase 3)
+
+# Cloud AI (API key in .env)
+google-genai==3.9.0          # Gemini: scene descriptions (Phase 2) and answers (Phase 3)
+anthropic==2.20.0            # optional alternative for scene descriptions
 
 # Tests
 pytest==9.2.0
 httpx2==2.18.1               # required by starlette.testclient
-google-genai==3.9.0
-certifi==2026.11.20

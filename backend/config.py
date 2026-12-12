@@ -131,6 +131,32 @@ class VisionConfig:
 
 
 @dataclass(frozen=True)
+class IntelligenceConfig:
+    # --- speech recognition (local, streaming: sherpa-onnx Zipformer transducer) ---
+    asr_model: str = field(default_factory=lambda: os.environ.get(
+        "ASR_MODEL", "sherpa-onnx-streaming-zipformer-en-2023-06-26"))
+    asr_threads: int = 2
+    asr_partial_interval_ms: int = 300  # how often live captions are sent while you speak
+    # --- answer model (Gemini, streaming) ---
+    llm_model: str = field(default_factory=lambda: os.environ.get("LLM_MODEL", "gemini-3.5-flash-lite"))
+    llm_thinking: str = field(default_factory=lambda: os.environ.get("LLM_THINKING", "minimal"))
+    llm_max_tokens: int = field(default_factory=lambda: _env_int("LLM_MAX_TOKENS", 400))
+    llm_timeout_s: float = 20.0
+    history_turns: int = 8  # past question/answer pairs kept for follow-ups ("what is its purpose?")
+    # --- speech synthesis (local, Piper) ---
+    tts_voice: str = field(default_factory=lambda: os.environ.get("TTS_VOICE", "en_US-lessac-medium"))
+    tts_chunk_ms: int = 200  # audio is sent to the browser in pieces of this length
+    # --- latency tricks ---
+    # Start understanding + answering after this much silence, before the end of speech is
+    # confirmed (VAD_MIN_SILENCE_MS). The answer is held back until the end is confirmed and
+    # thrown away if you continue speaking.
+    speculative: bool = field(default_factory=lambda: _env_bool("SPECULATIVE", True))
+    pause_ms: int = field(default_factory=lambda: _env_int("PAUSE_MS", 160))
+    # The first spoken piece may end at a comma once it has this many characters (faster first audio).
+    first_chunk_min_chars: int = 24
+
+
+@dataclass(frozen=True)
 class Settings:
     host: str = field(default_factory=lambda: os.environ.get("HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: _env_int("PORT", 8000))
@@ -149,6 +175,10 @@ class Settings:
     vad: VADConfig = field(default_factory=VADConfig)
     video: VideoConfig = field(default_factory=VideoConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
+    intelligence: IntelligenceConfig = field(default_factory=IntelligenceConfig)
+    models_dir: Path = ROOT_DIR / "models"
+    # One line per answered question with all timings (input for tools/benchmark.py).
+    turn_log: Path = field(default_factory=lambda: Path(os.environ.get("TURN_LOG", ROOT_DIR / "reports" / "turns.jsonl")))
 
 
 settings = Settings()

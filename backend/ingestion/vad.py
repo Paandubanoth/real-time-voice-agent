@@ -15,7 +15,6 @@ position inside the audio the client sent. They do not depend on network jitter.
 from __future__ import annotations
 
 import logging
-import urllib.request
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -23,6 +22,7 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 
+from backend.downloads import download
 from backend.config import VADConfig
 
 log = logging.getLogger(__name__)
@@ -35,18 +35,8 @@ def ensure_model(path: Path) -> Path:
     """Download the Silero ONNX model on first run if it is missing."""
     if path.is_file():
         return path
-    path.parent.mkdir(parents=True, exist_ok=True)
     log.info("Downloading Silero VAD model to %s", path)
-    tmp = path.with_suffix(".part")
-    # Use certifi's CA bundle: python.org builds on macOS ship without trusted certificates.
-    import ssl
-
-    import certifi
-
-    ctx = ssl.create_default_context(cafile=certifi.where())
-    with urllib.request.urlopen(SILERO_ONNX_URL, context=ctx, timeout=60) as r, open(tmp, "wb") as f:
-        f.write(r.read())
-    tmp.replace(path)
+    download(SILERO_ONNX_URL, path)
     return path
 
 
@@ -140,6 +130,11 @@ class VADSegmenter:
         self._silence_run = 0
         self._start_chunk = 0
         self._chunk_index = -1
+
+    @property
+    def silence_ms(self) -> float:
+        """Length of the current silence run while in speech (0 when not in speech)."""
+        return self._silence_run * self.chunk_ms if self.in_speech else 0.0
 
     def process(self, prob: float) -> VADEvent | None:
         self._chunk_index += 1

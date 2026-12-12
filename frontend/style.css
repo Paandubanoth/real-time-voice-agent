@@ -269,3 +269,16 @@ h1, h2, h3 { margin: 0; font-weight: 600; }
   .only-mobile { display: grid; }
   .head-pills { display: none; }
 }
+
+/* ---------- Phase 3: assistant answers ---------- */
+.msg.assistant { align-items: flex-start; }
+.msg.assistant .bubble { max-width: 78%; border-bottom-left-radius: 6px; position: relative; padding-right: 40px; }
+.msg.assistant .answer { white-space: pre-wrap; line-height: 1.5; }
+.msg.assistant .answer:empty::after { content: "Thinking…"; color: var(--faint); }
+.msg.assistant.streaming .answer:not(:empty)::after { content: "▍"; color: var(--accent); animation: pulse 0.9s ease-in-out infinite; }
+.msg.assistant .changed { font-size: 11.5px; color: var(--warn); margin-bottom: 4px; }
+.msg.assistant .changed:empty { display: none; }
+.msg.assistant .play { position: absolute; right: 8px; bottom: 8px; }
+.msg.assistant.speaking .bubble { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.msg.assistant.cancelled .answer { color: var(--muted); }
+.msg.user .msg-text.partial { color: rgba(255, 255, 255, 0.55); font-style: italic; }

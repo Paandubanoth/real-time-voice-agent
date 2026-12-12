@@ -6,11 +6,13 @@ Tasks per session (all independent, all cancelled together on disconnect):
     audio.run     -> VAD over the audio queue
     video.run     -> JPEG decode over the video queue -> vision pipeline (analysis, keyframes)
     vision.run    -> vision-model worker (describes keyframes, one request at a time)
+    turns         -> Phase 3 TurnPipeline: ASR while you speak, then LLM -> TTS per question
+                     (its tasks are spawned per turn, see streaming/pipeline.py)
     sender        -> the only coroutine that writes to the socket
     stats loop    -> periodic metrics snapshot to the UI
     level loop    -> ~10 Hz VAD probability / mic level for the meter
 
-Outbound messages go through a bounded queue so a slow client can never make
+Outbound messages (JSON text and binary assistant voice) go through a bounded queue so a slow client can never make
 the pipeline block or grow memory without bound.
 """
 
@@ -33,6 +35,9 @@ from backend.evaluation.latency import LatencyStats, now_ms
 from backend.ingestion.audio_stream import AudioStream, SpeechSegment, VADNotification
 from backend.ingestion.vad import SileroModel, VADEventType
 from backend.ingestion.video_stream import VideoStream
+from backend.intelligence.context_manager import ConversationStore
+from backend.intelligence import Intelligence
+from backend.streaming.pipeline import TurnPipeline
 from backend.vision.describer import VisionDescriber
 from backend.vision.vision_pipeline import VisionPipeline
 from backend.streaming.protocol import MediaKind, ProtocolError, unpack_media
@@ -49,15 +54,33 @@ class Session:
         model: SileroModel,
         settings: Settings,
         describer: VisionDescriber | None = None,
+        intelligence: Intelligence | None = None,
     ) -> None:
         self.ws = ws
         self.settings = settings
         self.id = uuid.uuid4().hex[:8]
         self.stats = LatencyStats()
         self.started_wall = time.time()
-        self.audio = AudioStream(model, settings.audio, settings.vad, self._on_vad, self.stats)
-        self._outbox: asyncio.Queue[str] = asyncio.Queue(maxsize=settings.outbound_queue_max)
+        self._outbox: asyncio.Queue[str | bytes] = asyncio.Queue(maxsize=settings.outbound_queue_max)
         self.vision = VisionPipeline(settings.vision, self.stats, describer, self.send)
+        self.chat_id: str | None = None
+        ai = intelligence
+        self.turns = TurnPipeline(
+            settings.intelligence,
+            ai.asr if ai else None,
+            ai.llm if ai else None,
+            ai.tts if ai else None,
+            self.vision,
+            ai.conversations if ai else ConversationStore(),
+            self.stats,
+            self.send,
+            self.send_bytes,
+            lambda: self.chat_id,
+            settings.turn_log,
+            self.id,
+        )
+        self.audio = AudioStream(model, settings.audio, settings.vad, self._on_vad, self.stats,
+                                 listener=self.turns, pause_ms=settings.intelligence.pause_ms)
         self.video = VideoStream(settings.video, self.stats, on_frame=self.vision.on_frame)
         self._outbox_dropped = 0
         self._utterance = 0
@@ -65,7 +88,7 @@ class Session:
         self._client_stats: dict[str, Any] = {}
         self._protocol_errors = 0
         self._background: set[asyncio.Task] = set()
-        self.chat_id: str | None = None
+        self._voice_bytes = 0
 
     # ------------------------------------------------------------------ lifecycle
     async def run(self) -> None:
@@ -98,6 +121,7 @@ class Session:
             await asyncio.gather(receiver, *tasks, return_exceptions=True)
             # Workers are stopped, so closing an open segment cannot race with VAD.
             await self.audio.flush()
+            await self.turns.close()
             await asyncio.gather(*self._background, return_exceptions=True)
             if self.ws.client_state is WebSocketState.CONNECTED:
                 try:
@@ -133,8 +157,10 @@ class Session:
             return
         if pkt.kind is MediaKind.AUDIO:
             self.audio.push(pkt.payload, pkt.seq, pkt.client_ts)
-        else:
+        elif pkt.kind is MediaKind.VIDEO:
             self.video.push(pkt.payload, pkt.seq, pkt.client_ts)
+        else:
+            self._protocol_errors += 1  # voice frames only go server -> browser
 
     async def _on_text(self, text: str) -> bool:
         """Returns False when the client asked to end the session."""
@@ -162,6 +188,9 @@ class Session:
             self.chat_id = str(msg.get("chat_id") or "")[:64] or None
             log.info("[%s] active chat: %s", self.id, self.chat_id)
             self.send({"type": "chat.ack", "chat_id": self.chat_id})
+        elif kind == "turn.client":
+            # Browser timings for one answer: first audio byte received, first audible sound.
+            self.turns.on_client_metrics(msg)
         elif kind == "vision.context":
             # What the LLM would be told about the camera right now (Phase 3 uses the same text).
             text = self.vision.memory.context_text(now_ms())
@@ -183,6 +212,7 @@ class Session:
                 "model": self.vision.describer.name if self.vision.describer else None,
                 "fps": self.settings.vision.fps_active,
             },
+            "assistant": self.turns.snapshot(),
             "vad": {
                 "threshold": v.threshold,
                 "neg_threshold": v.neg_threshold,
@@ -201,6 +231,7 @@ class Session:
             # The user started talking: make sure the visual context is fresh by the time
             # they finish (re-check the newest frame against the keyframe with low thresholds).
             self.vision.request_fresh("speech_start")
+            self.turns.bind_utterance(self._current_utterance)
         msg: dict[str, Any] = {
             "type": f"vad.{ev.type.value}",
             "utterance_id": self._current_utterance,
@@ -232,6 +263,9 @@ class Session:
             f" duration {n.segment.duration_ms:.0f} ms" if n.segment else "",
         )
         self.send(msg)
+        if ev.type is VADEventType.SPEECH_END:
+            # Phase 3: answer the question (or release the answer that was started early).
+            await self.turns.on_speech_end(forced=n.segment.forced if n.segment else False)
 
     def _save_wav(self, seg: SpeechSegment, name: str) -> None:
         d: Path = self.settings.recordings_dir
@@ -253,10 +287,21 @@ class Session:
             self._outbox_dropped += 1
         self._outbox.put_nowait(json.dumps(msg))
 
+    def send_bytes(self, data: bytes) -> None:
+        """Queue a binary frame (assistant voice). Never dropped in favour of meters."""
+        if self._outbox.full():
+            self._outbox.get_nowait()
+            self._outbox_dropped += 1
+        self._voice_bytes += len(data)
+        self._outbox.put_nowait(data)
+
     async def _sender(self) -> None:
         while True:
-            text = await self._outbox.get()
-            await self.ws.send_text(text)
+            item = await self._outbox.get()
+            if isinstance(item, bytes):
+                await self.ws.send_bytes(item)
+            else:
+                await self.ws.send_text(item)
 
     async def _level_loop(self) -> None:
         while True:
@@ -303,6 +348,7 @@ class Session:
                 "seconds_since_last_frame": self.video.seconds_since_last_frame(),
             },
             "vision": self.vision.snapshot(),
+            "assistant": {**self.turns.snapshot(), "voice_kbytes": round(self._voice_bytes / 1024, 1)},
             "outbox_dropped": self._outbox_dropped,
             "protocol_errors": self._protocol_errors,
             "timings": self.stats.summaries(),

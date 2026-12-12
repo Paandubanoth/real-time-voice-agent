@@ -15,7 +15,7 @@ import asyncio
 import logging
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Protocol
 
 import numpy as np
 
@@ -65,6 +65,18 @@ class VADNotification:
 EventCallback = Callable[[VADNotification], Awaitable[None]]
 
 
+class SpeechListener(Protocol):
+    """Receives the user's speech audio as it happens (used by streaming ASR, Phase 3).
+
+    All methods are called from the audio task and must return quickly.
+    """
+
+    def speech_started(self, pre_roll: list[np.ndarray]) -> None: ...
+    def speech_chunk(self, pcm: np.ndarray) -> None: ...
+    def speech_paused(self, trigger: "AudioChunk") -> None: ...  # silence >= pause_ms, end not yet confirmed
+    def speech_resumed(self) -> None: ...  # the user kept talking after a pause
+
+
 @dataclass
 class AudioCounters:
     packets: int = 0
@@ -87,6 +99,8 @@ class AudioStream:
         vad_cfg: VADConfig,
         on_event: EventCallback,
         stats: LatencyStats,
+        listener: SpeechListener | None = None,
+        pause_ms: float = 160,
     ) -> None:
         self.cfg = audio_cfg
         self.vad = model.new_stream(audio_cfg.sample_rate)
@@ -94,6 +108,9 @@ class AudioStream:
         self.on_event = on_event
         self.stats = stats
         self.counters = AudioCounters()
+        self.listener = listener
+        self.pause_ms = pause_ms
+        self._paused = False
 
         self._queue: asyncio.Queue[AudioChunk] = asyncio.Queue(maxsize=audio_cfg.queue_max_chunks)
         self._remainder = np.zeros(0, dtype=np.int16)
@@ -171,12 +188,37 @@ class AudioStream:
             c.speech_chunks += 1
 
         self._ring.append(chunk)
-        if self._segment is not None:
+        in_segment = self._segment is not None
+        if in_segment:
             self._segment.append(chunk)
 
         event = self.segmenter.process(prob)
+        if in_segment and self.listener is not None:
+            self._notify(self.listener.speech_chunk, chunk.pcm)
         if event is not None:
             await self._emit(event, chunk)
+        self._track_pause(chunk)
+
+    def _track_pause(self, chunk: AudioChunk) -> None:
+        if self.listener is None:
+            return
+        if not self.segmenter.in_speech:
+            self._paused = False
+            return
+        silent = self.segmenter.silence_ms
+        if not self._paused and silent >= self.pause_ms:
+            self._paused = True
+            self._notify(self.listener.speech_paused, chunk)
+        elif self._paused and silent == 0:
+            self._paused = False
+            self._notify(self.listener.speech_resumed)
+
+    @staticmethod
+    def _notify(fn, *args) -> None:
+        try:
+            fn(*args)
+        except Exception:  # a listener bug must not kill audio ingestion
+            log.exception("speech listener failed")
 
     async def _emit(self, event: VADEvent, trigger: AudioChunk) -> None:
         segment = None
@@ -184,6 +226,8 @@ class AudioStream:
             first = round(event.boundary_ms / self.cfg.chunk_ms)
             pre_roll = round(self.segmenter.cfg.pre_roll_ms / self.cfg.chunk_ms)
             self._segment = [ch for ch in self._ring if ch.index >= first - pre_roll]
+            if self.listener is not None:
+                self._notify(self.listener.speech_started, [ch.pcm for ch in self._segment])
         else:
             segment = self._close_segment(event)
         lag = mono_ms() - trigger.recv_mono

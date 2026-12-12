@@ -60,7 +60,7 @@
               <span class="chip">“What is its purpose?”</span>
               <span class="chip">“Stop. Give me only the short answer.”</span>
             </div>
-            <p class="phase-note">Phase 2 build: speech detection, live streaming and scene understanding are active. Transcripts and spoken AI answers arrive in Phase 3.</p>
+            <p class="phase-note">Phase 3: I answer out loud, as fast as I can. Use headphones so I don't hear my own voice.</p>
           </div>
           <div class="thread" id="thread"></div>
         </section>
@@ -112,10 +112,24 @@
             <div class="tile"><span>Round trip</span><b id="m-rtt">–</b></div>
             <div class="tile" title="Chunk captured in the browser → VAD event back in the browser"><span>VAD event</span><b id="m-vadlat">–</b></div>
             <div class="tile" title="Silence needed to confirm you finished speaking"><span>End of speech</span><b id="m-eos">–</b></div>
-            <div class="tile muted" title="Time to first audio byte – Phase 3"><span>TTFAB</span><b id="m-ttfab">Phase 3</b></div>
+            <div class="tile" title="Time to first audio byte: end of your question confirmed → first byte of the spoken answer arrives (target < 500 ms)"><span>TTFAB</span><b id="m-ttfab">–</b></div>
+            <div class="tile" title="End of your question confirmed → the answer is actually audible (includes speaker output latency)"><span>First sound</span><b id="m-audible">–</b></div>
             <div class="tile muted" title="Barge-in cancellation – Phase 4"><span>Barge-in</span><b id="m-bargein">Phase 4</b></div>
-            <div class="tile"><span>Mic</span><b id="mic-status">off</b></div>
           </div>
+        </div>
+
+        <div class="stat-group">
+          <h3>Assistant <small id="as-status">idle</small></h3>
+          <dl class="kv">
+            <div><dt>Questions answered</dt><dd id="as-count">0</dd></div>
+            <div><dt>TTFAB p50 / p95</dt><dd id="as-ttfab">–</dd></div>
+            <div><dt>First sound p50 / p95</dt><dd id="as-audible">–</dd></div>
+            <div><dt>AI first word p50 (after end)</dt><dd id="as-llm">–</dd></div>
+            <div><dt>Early start used / discarded</dt><dd id="as-spec">–</dd></div>
+            <div><dt>Speech recognition</dt><dd id="as-asr">–</dd></div>
+            <div><dt>Answer model</dt><dd id="as-model">–</dd></div>
+            <div><dt>Voice</dt><dd id="as-voice">–</dd></div>
+          </dl>
         </div>
 
         <div class="stat-group">
@@ -148,6 +162,7 @@
             <span class="mono" id="vad-prob">0.00</span>
           </div>
           <dl class="kv">
+            <div><dt>Microphone</dt><dd id="mic-status">off</dd></div>
             <div><dt>Audio received</dt><dd id="a-secs">0 s</dd></div>
             <div><dt>Speech detected</dt><dd id="a-speech">0 s</dd></div>
             <div><dt>Segments</dt><dd id="a-segs">0</dd></div>
@@ -170,6 +185,19 @@
             <span class="voice-len"></span>
           </div>
           <div class="msg-text"></div>
+        </div>
+        <div class="msg-meta"></div>
+      </div>
+    </template>
+
+    <template id="tpl-assistant-msg">
+      <div class="msg assistant">
+        <div class="bubble">
+          <div class="changed"></div>
+          <div class="answer"></div>
+          <button class="play" title="Play the answer again" hidden>
+            <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z" /></svg>
+          </button>
         </div>
         <div class="msg-meta"></div>
       </div>

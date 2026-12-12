@@ -3,7 +3,10 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .env
-models/*.onnx
-models/*.part
+# downloaded automatically on first run (~150 MB)
+models/
+# your own questions and answers (timing log used by the benchmark)
+reports/turns.jsonl
 recordings/
 .DS_Store
+reports/.bench_audio/
