@@ -1,0 +1,13 @@
+# Runtime
+fastapi==0.168.0
+uvicorn[standard]==0.56.0
+numpy==2.5.5
+onnxruntime==1.32.0          # runs Silero VAD (ONNX) without PyTorch
+opencv-python-headless==5.1.0.95
+websockets==17.4             # used by tools/ws_test_client.py
+anthropic==2.20.0            # vision-language model (Phase 2) – optional at runtime without a key
+
+# Tests
+pytest==9.2.0
+httpx2==2.18.1               # required by starlette.testclient
+google-genai==3.9.0

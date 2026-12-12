@@ -1,1 +1,180 @@
-hii
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Voice Agent</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div class="app" id="app">
+      <!-- ============ Sidebar: chats ============ -->
+      <aside class="sidebar" id="sidebar">
+        <div class="brand">
+          <span class="logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4" /></svg>
+          </span>
+          <span>Voice Agent</span>
+        </div>
+
+        <button class="new-chat" id="new-chat">
+          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
+          New chat
+        </button>
+
+        <div class="chat-list-label">Recent</div>
+        <nav class="chat-list" id="chat-list"></nav>
+
+        <div class="sidebar-foot">
+          <span class="dot" id="server-dot"></span>
+          <span id="server-label">Connecting to server…</span>
+        </div>
+      </aside>
+
+      <!-- ============ Main: conversation ============ -->
+      <main class="main">
+        <header class="main-head">
+          <button class="icon-btn only-mobile" id="toggle-sidebar" title="Chats">
+            <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+          </button>
+          <h1 id="chat-title">New chat</h1>
+          <div class="head-pills">
+            <span class="pill" id="ws-status" data-state="off">Not started</span>
+            <span class="pill" id="pipeline-status" data-state="off">Idle</span>
+          </div>
+          <button class="icon-btn" id="toggle-panel" title="Camera & stats">
+            <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M15 4v16" /></svg>
+          </button>
+        </header>
+
+        <section class="messages" id="messages">
+          <div class="welcome" id="welcome">
+            <div class="welcome-orb" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z" /><path d="M19 11a7 7 0 0 1-14 0M12 18v3" /></svg>
+            </div>
+            <h2>Show me something and just talk</h2>
+            <p>Press <b>Start</b> to turn on your camera and microphone. Then just talk — I hear you continuously, no buttons needed between questions.</p>
+            <div class="suggestions">
+              <span class="chip">“What device am I holding?”</span>
+              <span class="chip">“What’s on my desk right now?”</span>
+              <span class="chip">“What is its purpose?”</span>
+              <span class="chip">“Stop. Give me only the short answer.”</span>
+            </div>
+            <p class="phase-note">Phase 2 build: speech detection, live streaming and scene understanding are active. Transcripts and spoken AI answers arrive in Phase 3.</p>
+          </div>
+          <div class="thread" id="thread"></div>
+        </section>
+
+        <!-- Composer -->
+        <footer class="composer">
+          <div class="composer-inner">
+            <div class="composer-status">
+              <div class="bars" id="bars" aria-hidden="true">
+                <i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+              </div>
+              <div>
+                <div class="status-main" id="status-main">Press Start to begin</div>
+                <div class="status-sub" id="status-sub">Camera and microphone stay off until you press Start</div>
+              </div>
+            </div>
+            <button class="start-btn" id="start-btn" title="Start camera and microphone">
+              <span class="rec-dot" id="rec-dot"></span>
+              <span class="lbl" id="start-label">Start</span>
+            </button>
+          </div>
+        </footer>
+      </main>
+
+      <!-- ============ Right panel: camera + live stats ============ -->
+      <aside class="panel" id="panel">
+        <div class="cam">
+          <video id="preview" autoplay playsinline muted></video>
+          <div class="cam-empty" id="video-empty">
+            <svg viewBox="0 0 24 24"><path d="M15 10l5-3v10l-5-3M3 7h12v10H3z" /></svg>
+            Camera starts with the conversation
+          </div>
+          <span class="live-badge" id="live-badge" hidden>LIVE</span>
+          <span class="cam-status" id="cam-status" data-state="off">camera off</span>
+        </div>
+
+        <div class="stat-group scene">
+          <h3>What the assistant sees <small id="scene-age"></small></h3>
+          <p class="scene-summary" id="scene-summary">Nothing yet – press Start.</p>
+          <div class="chips" id="scene-objects"></div>
+          <div class="kf-strip" id="kf-strip" aria-label="Recent keyframes"></div>
+          <button class="link-btn" id="show-context" disabled>Show the text context sent to the AI</button>
+          <pre class="context-box" id="context-box" hidden></pre>
+        </div>
+
+        <div class="stat-group">
+          <h3>Latency</h3>
+          <div class="tiles">
+            <div class="tile"><span>Round trip</span><b id="m-rtt">–</b></div>
+            <div class="tile" title="Chunk captured in the browser → VAD event back in the browser"><span>VAD event</span><b id="m-vadlat">–</b></div>
+            <div class="tile" title="Silence needed to confirm you finished speaking"><span>End of speech</span><b id="m-eos">–</b></div>
+            <div class="tile muted" title="Time to first audio byte – Phase 3"><span>TTFAB</span><b id="m-ttfab">Phase 3</b></div>
+            <div class="tile muted" title="Barge-in cancellation – Phase 4"><span>Barge-in</span><b id="m-bargein">Phase 4</b></div>
+            <div class="tile"><span>Mic</span><b id="mic-status">off</b></div>
+          </div>
+        </div>
+
+        <div class="stat-group">
+          <h3>Vision pipeline <small id="vis-status">idle</small></h3>
+          <div class="filter-bar" title="Share of analysed frames that were NOT sent to the vision model">
+            <div class="filter-fill" id="filter-fill"></div>
+            <span id="filter-label">–</span>
+          </div>
+          <dl class="kv">
+            <div><dt>Captured in browser</dt><dd id="f-captured">0</dd></div>
+            <div><dt>Sent (skipped: backpressure)</dt><dd><span id="f-sent">0</span> (<span id="f-skipped">0</span>)</dd></div>
+            <div><dt>Analysed on server</dt><dd id="f-analyzed">0</dd></div>
+            <div><dt>Keyframes → vision model</dt><dd id="f-keyframes">0</dd></div>
+            <div><dt>Filtered: redundant / motion / dark</dt><dd id="f-filtered">–</dd></div>
+            <div><dt>Capture rate (dynamic)</dt><dd id="f-fps">–</dd></div>
+            <div><dt>Analysis p50 / p95</dt><dd id="f-analyze">–</dd></div>
+            <div><dt>Decode p50 / p95</dt><dd id="f-decode">–</dd></div>
+            <div><dt>Vision model calls (failed)</dt><dd id="f-vlm">–</dd></div>
+            <div><dt>Vision model latency p50</dt><dd id="f-vlm-ms">–</dd></div>
+            <div><dt>Image tokens: all frames → sent</dt><dd id="f-tokens">–</dd></div>
+            <div><dt>Resolution · dropped on server</dt><dd><span id="f-res">–</span> · <span id="f-dropped">0</span></dd></div>
+          </dl>
+        </div>
+
+        <div class="stat-group">
+          <h3>Audio &amp; VAD</h3>
+          <div class="vad-row">
+            <span class="vad-dot" id="vad-dot"></span>
+            <div class="meter"><div class="meter-fill" id="vad-meter"></div><div class="meter-thresh" id="vad-thresh"></div></div>
+            <span class="mono" id="vad-prob">0.00</span>
+          </div>
+          <dl class="kv">
+            <div><dt>Audio received</dt><dd id="a-secs">0 s</dd></div>
+            <div><dt>Speech detected</dt><dd id="a-speech">0 s</dd></div>
+            <div><dt>Segments</dt><dd id="a-segs">0</dd></div>
+            <div><dt>Chunks dropped</dt><dd id="a-drop">0</dd></div>
+            <div><dt>VAD inference p50 / p95</dt><dd id="a-infer">–</dd></div>
+            <div><dt>Server queue depth</dt><dd id="a-queue">0</dd></div>
+          </dl>
+        </div>
+      </aside>
+    </div>
+
+    <template id="tpl-user-msg">
+      <div class="msg user">
+        <div class="bubble">
+          <div class="voice">
+            <button class="play" title="Play what the server received" hidden>
+              <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z" /></svg>
+            </button>
+            <div class="wave" aria-hidden="true"></div>
+            <span class="voice-len"></span>
+          </div>
+          <div class="msg-text"></div>
+        </div>
+        <div class="msg-meta"></div>
+      </div>
+    </template>
+
+    <script src="app.js" type="module"></script>
+  </body>
+</html>
