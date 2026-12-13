@@ -28,12 +28,16 @@ every question; sometimes the latest camera image is attached as well.
 
 Rules:
 - Your reply is spoken aloud. Use plain conversational sentences: no lists, markdown, emojis or symbols.
-- Be brief: one or two short sentences, unless the user asks for detail or a longer explanation.
+- Be brief: one or two short sentences, unless the user asks for a story, a list, details or an
+  explanation; then answer properly in several sentences, even if earlier answers were short.
 - Put the direct answer in the first few words.
 - For questions about what you see, use the CURRENT VIEW; it is more recent than anything said earlier.
   If an image is attached, it is the newest view: trust it over the text.
 - If the view does not show enough to answer, say so briefly.
 - Use the conversation history to understand words like "it", "that" or "its".
+- The user can interrupt you while you speak. If they interrupt and ask for a shorter or simpler answer
+  (for example "Stop. Give me only the short answer."), answer the question you were interrupted on again,
+  in one short sentence. If they interrupt with a new question, answer the new question.
 - The user's words come from speech recognition and may contain small mistakes; interpret them sensibly.
 - Speak as if you see the scene yourself; never mention "visual context", "descriptions" or "the vision system".
 """
@@ -57,6 +61,13 @@ class Conversation:
         while len(self.turns) > self.max_turns:
             self.turns.popleft()
 
+    def mark_interrupted(self, question: str) -> None:
+        """The user cut off the answer to `question` while it was still playing."""
+        for t in reversed(self.turns):
+            if t.question == question:
+                t.interrupted = True
+                return
+
     def build(self, question: str, visual_context: str, changes_since_last: list[str],
               image_attached: bool) -> list[Message]:
         msgs: list[Message] = []
@@ -67,6 +78,9 @@ class Conversation:
                 answer += " [the user interrupted this answer]"
             msgs.append(Message("assistant", answer))
         parts = [visual_context]
+        last = self.turns[-1] if self.turns else None
+        if last is not None and last.interrupted:
+            parts.append(f'NOTE: the user just interrupted your answer to "{last.question}" while you were speaking.')
         if changes_since_last:
             parts.append("CHANGED SINCE THE USER'S PREVIOUS QUESTION: " + "; ".join(changes_since_last))
         if image_attached:

@@ -71,7 +71,7 @@ class SpeechListener(Protocol):
     All methods are called from the audio task and must return quickly.
     """
 
-    def speech_started(self, pre_roll: list[np.ndarray]) -> None: ...
+    def speech_started(self, pre_roll: list[np.ndarray], trigger: "AudioChunk | None" = None) -> None: ...
     def speech_chunk(self, pcm: np.ndarray) -> None: ...
     def speech_paused(self, trigger: "AudioChunk") -> None: ...  # silence >= pause_ms, end not yet confirmed
     def speech_resumed(self) -> None: ...  # the user kept talking after a pause
@@ -227,7 +227,7 @@ class AudioStream:
             pre_roll = round(self.segmenter.cfg.pre_roll_ms / self.cfg.chunk_ms)
             self._segment = [ch for ch in self._ring if ch.index >= first - pre_roll]
             if self.listener is not None:
-                self._notify(self.listener.speech_started, [ch.pcm for ch in self._segment])
+                self._notify(self.listener.speech_started, [ch.pcm for ch in self._segment], trigger)
         else:
             segment = self._close_segment(event)
         lag = mono_ms() - trigger.recv_mono

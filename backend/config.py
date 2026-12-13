@@ -135,6 +135,10 @@ class IntelligenceConfig:
     # --- speech recognition (local, streaming: sherpa-onnx Zipformer transducer) ---
     asr_model: str = field(default_factory=lambda: os.environ.get(
         "ASR_MODEL", "sherpa-onnx-streaming-zipformer-en-2023-06-26"))
+    # Final transcript (what the answer model receives): a more accurate non-streaming model run on
+    # the whole utterance at the pause (~85 ms). The streaming model above is then only used for live
+    # captions. parakeet (660 MB, most accurate) | whisper-base (160 MB) | moonshine-base | none
+    asr_final_model: str = field(default_factory=lambda: os.environ.get("ASR_FINAL_MODEL", "parakeet").strip().lower())
     asr_threads: int = 2
     asr_partial_interval_ms: int = 300  # how often live captions are sent while you speak
     # --- answer model (Gemini, streaming) ---
@@ -162,6 +166,12 @@ class IntelligenceConfig:
     # If the answer stream stalls this long after its first words, speak what has arrived instead
     # of waiting for a comma/full stop (Gemini sometimes pauses ~1 s after the first few words).
     first_piece_stall_ms: int = field(default_factory=lambda: _env_int("FIRST_PIECE_STALL_MS", 250))  # 0 = off
+    # --- Phase 4: barge-in ---
+    # When you start speaking while the assistant is answering (thinking or talking), stop it at once.
+    barge_in: bool = field(default_factory=lambda: _env_bool("BARGE_IN", True))
+    # If the browser does not report playback, assume the answer audio is still playing until
+    # first audio sent + audio length + this margin.
+    playback_margin_ms: int = 300
 
 
 @dataclass(frozen=True)

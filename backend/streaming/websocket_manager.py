@@ -12,7 +12,9 @@ Tasks per session (all independent, all cancelled together on disconnect):
     stats loop    -> periodic metrics snapshot to the UI
     level loop    -> ~10 Hz VAD probability / mic level for the meter
 
-Outbound messages (JSON text and binary assistant voice) go through a bounded queue so a slow client can never make
+Outbound messages (JSON text and binary assistant voice) go through a bounded priority queue
+(streaming/outbox.py: urgent barge-in messages overtake everything; a cancelled answer's queued
+audio is deleted) so a slow client can never make
 the pipeline block or grow memory without bound.
 """
 
@@ -37,6 +39,7 @@ from backend.ingestion.vad import SileroModel, VADEventType
 from backend.ingestion.video_stream import VideoStream
 from backend.intelligence.context_manager import ConversationStore
 from backend.intelligence import Intelligence
+from backend.streaming.outbox import Outbox
 from backend.streaming.pipeline import TurnPipeline
 from backend.vision.describer import VisionDescriber
 from backend.vision.vision_pipeline import VisionPipeline
@@ -61,7 +64,7 @@ class Session:
         self.id = uuid.uuid4().hex[:8]
         self.stats = LatencyStats()
         self.started_wall = time.time()
-        self._outbox: asyncio.Queue[str | bytes] = asyncio.Queue(maxsize=settings.outbound_queue_max)
+        self._outbox = Outbox(settings.outbound_queue_max)
         self.vision = VisionPipeline(settings.vision, self.stats, describer, self.send)
         self.chat_id: str | None = None
         ai = intelligence
@@ -78,11 +81,12 @@ class Session:
             lambda: self.chat_id,
             settings.turn_log,
             self.id,
+            emit_urgent=self.send_urgent,
+            purge_voice=self._outbox.purge_turn,
         )
         self.audio = AudioStream(model, settings.audio, settings.vad, self._on_vad, self.stats,
                                  listener=self.turns, pause_ms=settings.intelligence.pause_ms)
         self.video = VideoStream(settings.video, self.stats, on_frame=self.vision.on_frame)
-        self._outbox_dropped = 0
         self._utterance = 0
         self._current_utterance: str | None = None
         self._client_stats: dict[str, Any] = {}
@@ -188,6 +192,12 @@ class Session:
             self.chat_id = str(msg.get("chat_id") or "")[:64] or None
             log.info("[%s] active chat: %s", self.id, self.chat_id)
             self.send({"type": "chat.ack", "chat_id": self.chat_id})
+        elif kind == "playback":
+            # Browser: the answer audio of a turn started / finished playing (Phase 4 needs to know).
+            self.turns.on_playback(msg)
+        elif kind == "barge_in.client":
+            # Browser timings for one interruption (audio stopped how fast).
+            self.turns.on_barge_in_metrics(msg)
         elif kind == "turn.client":
             # Browser timings for one answer: first audio byte received, first audible sound.
             self.turns.on_client_metrics(msg)
@@ -279,21 +289,17 @@ class Session:
     # ------------------------------------------------------------------ outbound
     def send(self, msg: dict[str, Any], droppable: bool = False) -> None:
         """Queue a JSON message. Never blocks. Droppable messages (meters) are shed first."""
-        if self._outbox.full():
-            if droppable:
-                self._outbox_dropped += 1
-                return
-            self._outbox.get_nowait()
-            self._outbox_dropped += 1
-        self._outbox.put_nowait(json.dumps(msg))
+        self._outbox.put(json.dumps(msg), droppable=droppable)
+
+    def send_urgent(self, msg: dict[str, Any]) -> None:
+        """Queue a JSON message ahead of everything already waiting (barge-in)."""
+        self._outbox.put_urgent(json.dumps(msg))
 
     def send_bytes(self, data: bytes) -> None:
-        """Queue a binary frame (assistant voice). Never dropped in favour of meters."""
-        if self._outbox.full():
-            self._outbox.get_nowait()
-            self._outbox_dropped += 1
+        """Queue a binary frame (assistant voice), tagged with its turn so it can be purged."""
+        turn = int.from_bytes(data[1:5], "little") if data[:1] == bytes([MediaKind.VOICE]) else None
         self._voice_bytes += len(data)
-        self._outbox.put_nowait(data)
+        self._outbox.put(data, turn=turn)
 
     async def _sender(self) -> None:
         while True:
@@ -349,7 +355,8 @@ class Session:
             },
             "vision": self.vision.snapshot(),
             "assistant": {**self.turns.snapshot(), "voice_kbytes": round(self._voice_bytes / 1024, 1)},
-            "outbox_dropped": self._outbox_dropped,
+            "outbox_dropped": self._outbox.dropped,
+            "outbox_purged": self._outbox.purged,
             "protocol_errors": self._protocol_errors,
             "timings": self.stats.summaries(),
         }

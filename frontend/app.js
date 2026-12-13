@@ -38,6 +38,7 @@ const ui = {
   tplAssistant: $("tpl-assistant-msg"), ttfab: $("m-ttfab"), audible: $("m-audible"),
   asStatus: $("as-status"), asCount: $("as-count"), asTtfab: $("as-ttfab"), asAudible: $("as-audible"),
   asLlm: $("as-llm"), asSpec: $("as-spec"), asAsr: $("as-asr"), asModel: $("as-model"), asVoice: $("as-voice"),
+  bargein: $("m-bargein"), asBarge: $("as-barge"), asBargeMs: $("as-barge-ms"), asCancelMs: $("as-cancel-ms"),
   serverDot: $("server-dot"), serverLabel: $("server-label"),
   ws: $("ws-status"), pipeline: $("pipeline-status"), cam: $("cam-status"), mic: $("mic-status"),
   liveBadge: $("live-badge"), video: $("preview"), videoEmpty: $("video-empty"),
@@ -82,6 +83,7 @@ const state = {
   audioUrls: new Map(), // message id -> blob URL (memory only, not persisted)
   turns: new Map(), // turn id -> { m, el, utt, ttfab, audible, ... } (Phase 3 answers)
   speechEnds: new Map(), // utterance id -> vad.speech_end message (start point for TTFAB)
+  barges: new Map(), // turn id -> { stale } for interrupted answers (Phase 4)
   sceneCardShown: false, // one scene card per session; later changes are reported with the next answer
 };
 
@@ -340,11 +342,17 @@ const player = {
     if (!this.ctx) this.ctx = new AudioContext({ latencyHint: "interactive" });
     this.ctx.resume().catch(() => {});
   },
+  reported: false, // told the server "playing" for the current stretch of audio
   begin(turn, rate) {
     this.stopAll();
     this.turn = turn;
     this.rate = rate || 22050;
     this.chunks = [];
+  },
+  // Barge-in: silence immediately and refuse any further audio of this turn.
+  interrupt() {
+    this.stopAll();
+    this.turn = null;
   },
   // Returns timing info for the first chunk of a turn, else null.
   push(turn, buf, arrivedAt) {
@@ -364,9 +372,17 @@ const player = {
     src.start(at);
     this.nextTime = at + audio.duration;
     this.sources.add(src);
+    if (!this.reported) {
+      this.reported = true;
+      send({ type: "playback", turn, state: "playing" });
+    }
     src.onended = () => {
       this.sources.delete(src);
-      if (!this.sources.size) this.onIdle?.(this.turn);
+      if (!this.sources.size) {
+        this.reported = false;
+        send({ type: "playback", turn, state: "ended" });
+        this.onIdle?.(this.turn);
+      }
     };
     if (!first) return null;
     const out = this.ctx.outputLatency || this.ctx.baseLatency || 0;
@@ -374,8 +390,10 @@ const player = {
   },
   stopAll() {
     for (const s of this.sources) { try { s.onended = null; s.stop(); } catch { /* already stopped */ } }
+    if (this.sources.size && this.turn != null) send({ type: "playback", turn: this.turn, state: "ended" });
     this.sources.clear();
     this.nextTime = 0;
+    this.reported = false;
   },
   wav() {
     const n = this.chunks.reduce((a, c) => a + c.length, 0);
@@ -666,12 +684,25 @@ function handleMessage(msg) {
       setStatus("Listening…", "Ask again any time", "listening");
       break;
     }
+    case "barge_in":
+      onBargeIn(msg);
+      break;
+    case "barge_in.done": {
+      const t = state.turns.get(msg.turn);
+      if (t) {
+        t.m.meta = `${t.m.meta ? `${t.m.meta} · ` : ""}generation stopped in ${fmtMs(msg.generation_cancel_ms)}`;
+        fillAssistant(t.el, t.m);
+        store.save();
+      }
+      break;
+    }
     case "turn.cancelled": {
       const t = state.turns.get(msg.turn);
       if (player.turn === msg.turn) player.stopAll();
       if (t) {
         t.m.cancelled = true;
-        t.m.meta = `${t.m.meta || ""} stopped – ${msg.reason === "superseded" ? "you asked something new" : msg.reason}`.trim();
+        const why = { superseded: "you asked something new", interrupted: "interrupted by you" }[msg.reason] || msg.reason;
+        if (!(t.m.meta || "").includes(why)) t.m.meta = `${t.m.meta ? `${t.m.meta} · ` : ""}stopped – ${why}`;
         t.el.classList.remove("streaming", "speaking");
         fillAssistant(t.el, t.m);
         store.save();
@@ -764,6 +795,8 @@ function onVoice(buf) {
   if (buf.byteLength <= HEADER_BYTES || dv.getUint8(0) !== KIND_VOICE) return;
   const turnId = dv.getUint32(1, true);
   const arrived = Date.now();
+  const barged = state.barges.get(turnId);
+  if (barged) { barged.stale++; return; } // audio of an interrupted answer: never played
   const first = player.push(turnId, buf.slice(HEADER_BYTES), arrived);
   const t = state.turns.get(turnId);
   if (!t || !first) return;
@@ -809,6 +842,39 @@ function onTurnDone(msg) {
     });
   }
   if (!player.sources.size) onPlaybackIdle(msg.turn);
+}
+
+// Phase 4 – barge-in: the server heard you speak while I was answering.
+// Stop the sound at once (before anything else) and measure how fast that was.
+function onBargeIn(msg) {
+  const wasPlaying = player.turn === msg.turn && player.sources.size > 0;
+  player.interrupt();
+  const stoppedAt = Date.now();
+  state.barges.set(msg.turn, { stale: 0 });
+  // Confirmed speech (capture time of the audio chunk that confirmed it) → sound stopped.
+  const stopMs = msg.trigger_client_ts ? stoppedAt - msg.trigger_client_ts : null;
+  const outMs = (player.ctx?.outputLatency || player.ctx?.baseLatency || 0) * 1000;
+  if (stopMs != null) ui.bargein.textContent = fmtMs(stopMs);
+  const t = state.turns.get(msg.turn);
+  if (t) {
+    t.el.classList.remove("streaming", "speaking");
+    t.el.classList.add("cancelled");
+    t.m.cancelled = true;
+    t.m.meta = `${t.m.meta ? `${t.m.meta} · ` : ""}stopped – interrupted by you${stopMs != null ? ` in ${fmtMs(stopMs)}` : ""}`;
+    fillAssistant(t.el, t.m);
+    store.save();
+  }
+  setPill(ui.pipeline, "You're speaking", "speech");
+  setStatus("Go ahead…", wasPlaying ? "I stopped talking – I'm listening" : "I stopped – I'm listening", "speaking");
+  // Report after a moment, so late (ignored) chunks of the old answer are counted too.
+  setTimeout(() => send({
+    type: "barge_in.client",
+    turn: msg.turn,
+    stop_ms: stopMs,
+    audible_stop_ms: stopMs != null ? stopMs + outMs : null,
+    stale_chunks_ignored: state.barges.get(msg.turn)?.stale ?? 0,
+    was_playing: wasPlaying,
+  }), 800);
 }
 
 function onPlaybackIdle(turnId) {
@@ -870,6 +936,9 @@ function renderStats(s) {
     ui.asAudible.textContent = fmtPair(t.first_audible_ms);
     ui.asLlm.textContent = t.turn_llm_first_token_ms ? fmtMs(t.turn_llm_first_token_ms.p50) : "–";
     ui.asSpec.textContent = `${as.speculative_used} / ${as.speculative_discarded}`;
+    ui.asBarge.textContent = as.barge_ins ?? 0;
+    ui.asBargeMs.textContent = fmtPair(t.barge_in_stop_ms);
+    ui.asCancelMs.textContent = t.barge_in_generation_cancel_ms ? fmtMs(t.barge_in_generation_cancel_ms.p50) : "–";
     ui.asAsr.textContent = as.asr ? "on (local)" : "off";
     ui.asModel.textContent = as.llm ? as.llm.replace("gemini:", "") : "off – no API key";
     ui.asVoice.textContent = as.tts ? as.tts.replace("piper:", "") : "off";
@@ -1003,6 +1072,7 @@ async function stop() {
   await player.close();
   for (const t of state.turns.values()) t.el.classList.remove("streaming", "speaking");
   state.turns.clear();
+  state.barges.clear();
   ui.asStatus.textContent = "idle";
   ui.video.srcObject = null;
   ui.videoEmpty.hidden = false;

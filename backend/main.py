@@ -77,6 +77,16 @@ async def _auto_shutdown_watcher(app: FastAPI) -> None:
 app = FastAPI(title="Real-Time Multimodal Voice Agent", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def no_stale_frontend(request, call_next):
+    """Make the browser re-check the page files on every load (cheap 304 if unchanged), so an
+    updated app.js / style.css is always used instead of an old cached copy."""
+    response = await call_next(request)
+    if request.method == "GET" and not request.url.path.startswith(("/health", "/ws", "/presence")):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 @app.get("/health")
 async def health() -> dict:
     return {

@@ -8,8 +8,8 @@ aiming to start speaking in under half a second. Built for the **Wipro Top Coder
 |---|---|---|
 | 1 | Stream mic and camera to the server; detect when you start and stop speaking (VAD) | ✅ Done |
 | 2 | Send only *important* camera frames to the AI; describe them; remember what was seen | ✅ Done |
-| 3 | Speech → text → AI answer → voice, streaming, first sound in **< 500 ms** | ✅ Built and tested · ⚠️ speed target not met with Gemini (median ~1.1 s, see below) |
-| 4 | Barge-in: interrupt the assistant while it talks, stop in **< 150 ms** | ⏳ Planned |
+| 3 | Speech → text → AI answer → voice, streaming, first sound in **< 500 ms** | ✅ Built and tested · ⚠️ speed target not met with Gemini (median ~0.6–1.1 s, see below) |
+| 4 | Barge-in: interrupt the assistant while it talks, stop in **< 150 ms** | ✅ Done · measured ~5 ms (20 / 20 under 150 ms) |
 
 📄 **Other documents in this folder**
 
@@ -20,6 +20,7 @@ aiming to start speaking in under half a second. Built for the **Wipro Top Coder
 | [reports/architecture.md](reports/architecture.md) | Architecture flowcharts: whole system, session tasks, each phase, answer timeline |
 | [reports/phase2_vision_benchmark.md](reports/phase2_vision_benchmark.md) | Full Phase 2 benchmark results |
 | [reports/phase3_benchmark.md](reports/phase3_benchmark.md) | Phase 3 benchmark: 25 spoken questions, every timing |
+| [reports/phase4_bargein_benchmark.md](reports/phase4_bargein_benchmark.md) | Phase 4 benchmark: 20 interruptions, every timing |
 
 ---
 
@@ -41,7 +42,7 @@ python run.py                   # macOS/Linux: python3 run.py
 ```
 
 * The **first run** sets everything up by itself: it creates `.venv`, installs the libraries and downloads the
-  speech models (~150 MB). This takes a few minutes, once.
+  speech models (~800 MB). This takes a few minutes, once.
 * Chrome opens the app. Press **Start** and allow the camera and microphone.
 * **Close the tab** and the server stops by itself about 5 seconds later.
 * Shortcuts: `./start.command` (macOS/Linux) or double-click `start.bat` (Windows).
@@ -151,8 +152,12 @@ question + last 8 Q&A + camera memory ──► Gemini (streams text)
                                     browser plays chunk 1 while Gemini is still writing
 ```
 
-1. **Speech recognition (ASR):** a streaming Zipformer model (sherpa-onnx, 73 MB, runs on your laptop, no key)
-   turns speech into words *while you talk*. Live captions appear in your voice bubble.
+1. **Speech recognition (ASR), two local models (no key):**
+   * a streaming Zipformer model (73 MB) turns speech into words *while you talk*, for the **live captions**;
+   * an accurate model, **NVIDIA Parakeet TDT 0.6B** (660 MB), makes the **final transcript** that Gemini answers.
+     It runs at the 160 ms pause and needs ~85 ms. On 42 Indian-English test questions with noise, it cut word
+     errors from **15.3 % to ~6 %**: "India vs Sri Lanka" instead of "India verses she lanca".
+     `ASR_FINAL_MODEL=whisper-base` in `.env` is a lighter option (160 MB, 8 % errors).
 2. **Context:** the answer model gets your question, the last 8 questions and answers (so "what is *its* purpose?"
    works), the Phase 2 visual memory as text, and "what changed since your last question". The camera image
    is attached only when the scene *really* changed and has no description yet, because the image adds ~450 ms.
@@ -178,6 +183,40 @@ question + last 8 Q&A + camera memory ──► Gemini (streams text)
 **Measured for every answer:** final transcript, first AI text, first speakable piece, first voice chunk and
 first audio sent (server); **TTFAB** and **first audible sound** (browser). Each answer is logged to
 `reports/turns.jsonl`, and `python -m backend.evaluation.benchmark` summarises it.
+
+---
+
+## Phase 4: Barge-in (interrupt the assistant)
+
+**Goal:** if you start talking while the assistant is answering, it stops at once (target **< 150 ms**),
+throws away the rest of that answer and listens to you.
+
+```
+assistant is thinking or speaking
+        │
+you start talking ──► VAD confirms speech (160 ms, so coughs/clicks don't count)
+        │
+        ├─► 1. URGENT "barge_in" message overtakes everything queued → browser stops the sound instantly
+        │       and ignores any later audio of that answer (every chunk carries its turn number)
+        ├─► 2. that answer's audio still queued on the server is deleted
+        ├─► 3. the Gemini stream and the Piper voice task are cancelled
+        └─► 4. your words are already being transcribed → the next turn starts normally
+```
+
+1. **Continuous listening:** the microphone and speech detection never stop, even while the assistant talks.
+2. **When it counts as an interruption:** you start speaking while an answer is still being written **or** still
+   playing. The browser reports "playing" / "ended", so speaking *after* the answer ended is just a new question.
+3. **Priority lane:** the server's outgoing queue (`streaming/outbox.py`) has an urgent lane, so the stop message
+   never waits behind audio.
+4. **No stale audio:** queued chunks of the cancelled answer are deleted on the server, and the browser drops any
+   chunk with an old turn number.
+5. **Memory:** the cut answer stays in the conversation, marked *interrupted*, so **"Stop. Give me only the short
+   answer."** gets a one-sentence answer to the question you interrupted.
+6. **Repeated interruptions** work without restarting, and answers never mix.
+7. **Switch:** `BARGE_IN=0` in `.env` turns it off (then a new question replaces the answer only when it ends).
+
+**Measured for every interruption:** cancellation time in the browser (speech confirmed → sound stopped),
+server time to cancel the AI work, stale chunks (must be 0). Shown in the **Barge-in** tile and the Assistant panel.
 
 ---
 
@@ -233,6 +272,21 @@ first audio sent (server); **TTFAB** and **first audible sound** (browser). Each
   Gemini's own speed moves by ±100 ms between runs. Details are in the report.
 * Speech recognition heard 17 / 25 robot-voice questions exactly; the rest had small errors such as
   "touchscreen" → "dutch screen". Answers were still sensible.
+
+**Phase 4: 20 interruptions with real Gemini** (`tools/bargein_benchmark.py`, full table in
+[reports/phase4_bargein_benchmark.md](reports/phase4_bargein_benchmark.md))
+
+| What | median | p95 | min | max |
+|---|---|---|---|---|
+| **Cancellation time** (interrupting speech confirmed → assistant audio stopped) | **4.8 ms** | 5.6 ms | 1.7 ms | 6.1 ms |
+| Same, from the first moment of your speech (+160 ms confirmation) | 164.8 ms | 165.6 ms | 161.7 ms | 166.1 ms |
+| Server: Gemini stream + voice task cancelled | 3.2 ms | 4.0 ms | 1.3 ms | 4.5 ms |
+
+* **Cancellation under 150 ms: 20 / 20.** Stale audio after the stop: **0 chunks.** All 20 "Stop. Give me only
+  the short answer." follow-ups got a short answer to the interrupted question.
+* Measured on one machine (localhost). In the browser, the sound needs one more audio buffer plus the speaker's
+  output delay to go silent; the app shows this too. Over Wi-Fi, add the network round trip (a few ms).
+* The 160 ms confirmation is deliberate, so coughs and clicks don't interrupt the assistant.
 * *First audible sound* is measured in the browser (the **First sound** tile), not by the robot client.
 
 ---
@@ -241,10 +295,11 @@ first audio sent (server); **TTFAB** and **first audible sound** (browser). Each
 
 ```bash
 # macOS/Linux                                   # Windows: use .venv\Scripts\python instead
-.venv/bin/python -m pytest -q                   # 48 automatic tests (Phase 1–3), ~27 s, no paid API calls
+.venv/bin/python -m pytest -q                   # 57 automatic tests (Phases 1–4), ~32 s, no paid API calls
 .venv/bin/python tools/vision_benchmark.py      # Phase 2 benchmark → reports/phase2_vision_benchmark.md
 .venv/bin/python tools/turn_benchmark.py        # Phase 3: 25 spoken questions → reports/phase3_benchmark.md
                                                 #   (needs the app running and GEMINI_API_KEY; uses ~50 Gemini calls)
+.venv/bin/python tools/bargein_benchmark.py     # Phase 4: 20 interruptions → reports/phase4_bargein_benchmark.md
 .venv/bin/python -m backend.evaluation.benchmark   # summary of your own questions in the browser
 .venv/bin/python tools/ws_test_client.py tests/fixtures/speech_sample.wav --expect 2   # robot user (server must be running)
 ```
@@ -286,11 +341,12 @@ backend/
                             visual_buffer.py (visual memory)
   intelligence/             asr.py (speech-to-text), llm.py (Gemini answers), tts.py (voice),
                             context_manager.py (conversation memory + what the model is told)
-  streaming/pipeline.py     Phase 3 turn pipeline: ASR → LLM → TTS, early start, timings
+  streaming/pipeline.py     turn pipeline: ASR → LLM → TTS, early start, barge-in, timings
+  streaming/outbox.py       outgoing queue with an urgent lane (barge-in) and stale-audio purge
   evaluation/               latency.py (timing stats), synthetic_video.py, benchmark.py (TTFAB statistics)
   downloads.py              downloads the models on first run (~150 MB, into models/)
-tools/                      test client, test-audio maker, vision benchmark, turn_benchmark.py (TTFAB)
-tests/                      test_phase1.py (14), test_phase2.py (15), test_phase3.py (19)
+tools/                      test client, test-audio maker, vision / turn (TTFAB) / barge-in benchmarks
+tests/                      test_phase1.py (14), test_phase2.py (15), test_phase3.py (19), test_phase4.py (9)
 reports/                    benchmark results
 ```
 
@@ -315,9 +371,11 @@ reports/                    benchmark results
   From its first word to our first audio byte takes another ~100–270 ms (waiting for a speakable piece + voice).
 * **Use headphones** for the demo. Loud speakers can leak the assistant's voice back into the mic. The echo guard
   catches most of it, but not all.
-* Speech recognition is a small English model: accents, noise and unusual words cause mistakes.
-* Interrupting the assistant *while it speaks* (barge-in) is Phase 4. Right now, a new question replaces the
-  current answer only once that question has ended.
+* Speech recognition still makes some mistakes with strong noise or unusual names (~6–8 % of words in our accent tests).
+* **Gemini has no internet access here**, so questions about today's news or live sports scores can't be answered
+  with current facts.
+* **Barge-in with laptop speakers:** if the microphone hears the assistant's own voice, it can interrupt itself.
+  Chrome's echo cancellation removes most of it, but **use headphones** for the demo. `BARGE_IN=0` turns it off.
 * The frame-filter thresholds were tuned on synthetic video. In a very dark room, if you see extra keyframes, raise
   `VISION_CHANGE_PIXEL_FRAC` in `.env`; if small objects are missed, lower it.
 * A very small object (like a coin) may not trigger a keyframe on its own. It is still caught by the more

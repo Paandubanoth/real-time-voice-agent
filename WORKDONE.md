@@ -1,6 +1,6 @@
 # Work Done So Far: Explained Simply
 
-This document explains **everything we have built so far** (up to the end of Phase 3), in the order we built it,
+This document explains **everything we have built so far** (all four phases), in the order we built it,
 in plain language. Read it from top to bottom. By the end you should be able to explain the whole project to
 someone else.
 
@@ -15,12 +15,13 @@ someone else.
 7. [Switching the AI to Gemini](#7-switching-the-ai-to-gemini)
 8. [One command for every computer](#8-one-command-for-every-computer)
 9. [Phase 3: The assistant talks back](#9-phase-3-the-assistant-talks-back)
-10. [The complete flow, start to finish](#10-the-complete-flow-start-to-finish)
-11. [Problems we hit and how we fixed them](#11-problems-we-hit-and-how-we-fixed-them)
-12. [Numbers we measured](#12-numbers-we-measured-all-real-none-made-up)
-13. [What comes next](#13-what-comes-next)
-14. [Glossary](#14-glossary-words-you-should-know)
-15. [Explaining it in 1 minute](#15-how-to-explain-this-project-in-1-minute)
+10. [Phase 4: Interrupting the assistant (barge-in)](#10-phase-4-interrupting-the-assistant-barge-in)
+11. [The complete flow, start to finish](#11-the-complete-flow-start-to-finish)
+12. [Problems we hit and how we fixed them](#12-problems-we-hit-and-how-we-fixed-them)
+13. [Numbers we measured](#13-numbers-we-measured-all-real-none-made-up)
+14. [What comes next](#14-what-comes-next)
+15. [Glossary](#15-glossary-words-you-should-know)
+16. [Explaining it in 1 minute](#16-how-to-explain-this-project-in-1-minute)
 
 ---
 
@@ -42,7 +43,7 @@ The assignment (Wipro Top Coder Challenge) splits the work into **4 phases**:
 | 1 | Streaming ingestion and VAD | Get the mic and camera data to the server and detect when you speak | ✅ Done |
 | 2 | Dynamic visual buffering and token optimization | Only send *important* camera frames to the AI and remember what it saw | ✅ Done |
 | 3 | Streaming AI answer and speech (TTFAB < 500 ms) | Turn your speech into text, ask the AI, and speak the reply fast | ✅ Built · ⚠️ speed target not met (Gemini is slow) |
-| 4 | Barge-in (< 150 ms) | Let you interrupt the assistant while it talks | ⏳ Next |
+| 4 | Barge-in (< 150 ms) | Let you interrupt the assistant while it talks | ✅ Done (~5 ms) |
 
 The rule we follow: **finish and test one phase before starting the next.**
 
@@ -111,7 +112,7 @@ need this because audio and video flow **continuously**, many times per second.
    │   ├── intelligence/       ← speech-to-text, Gemini answers, voice, conversation memory (Phase 3)
    │   └── evaluation/         ← timing and measurement tools
    ├── models/                 ← AI model files, downloaded automatically on first run (not in Git)
-   ├── tests/                  ← automatic tests for Phases 1–3 (48 tests)
+   ├── tests/                  ← automatic tests for Phases 1–4 (57 tests)
    ├── tools/                  ← test clients and the benchmark script
    └── reports/                ← benchmark results
    ```
@@ -671,7 +672,134 @@ control is the **tail** (the slow cases) and **correctness** (never answering th
 
 ---
 
-## 10. The complete flow, start to finish
+## 10. Phase 4: Interrupting the assistant (barge-in)
+
+### 10.1 The goal
+
+People interrupt each other all the time: *"Stop, just give me the short answer."* A good voice assistant must
+**stop talking immediately** when you start speaking, forget the rest of what it was going to say, and listen.
+The assignment asks for the stop to take **less than 150 ms**.
+
+### 10.2 When does it count as an interruption?
+
+The microphone and speech detection (Phase 1) **never stop**, even while the assistant talks. When the VAD
+confirms you started speaking (160 ms of speech, so a cough or click doesn't count), the server asks:
+**is an answer still running?**
+
+| Situation | Interruption? |
+|---|---|
+| The answer is still being written by Gemini ("thinking") | ✅ yes |
+| The answer's audio is still playing in the browser | ✅ yes |
+| The answer finished playing (the browser reported "ended") | ❌ no, it's simply your next question |
+
+The browser tells the server when an answer's audio **starts** and **ends** playing (`playback` messages). If a client
+doesn't report it (like our robot benchmark), the server estimates it from the audio length.
+
+### 10.3 What happens in those few milliseconds (`backend/streaming/pipeline.py`)
+
+```
+VAD: "you started speaking" + an answer is running
+   │
+   ├─ 1. send "barge_in" on the URGENT lane      → browser stops the sound NOW
+   ├─ 2. delete that answer's audio still queued on the server
+   ├─ 3. cancel the Gemini stream + the Piper voice task
+   ├─ 4. remember the cut answer as "interrupted" in the conversation
+   └─ 5. your new words are already being transcribed → next turn as usual
+```
+
+**Why an "urgent lane"?** All messages to the browser go through one queue (`backend/streaming/outbox.py`). If the
+stop message waited at the back, behind audio chunks, the assistant would keep talking. So the queue has two lanes:
+urgent messages **overtake** everything.
+
+**Why delete queued audio?** Any audio of the old answer that hasn't left the server yet is thrown away, so it can't
+arrive late.
+
+### 10.4 In the browser (`frontend/app.js`)
+
+* On `barge_in`, the player **stops all scheduled sound at once** and forgets the current turn.
+* Every audio chunk carries its **turn number**. Chunks of an interrupted turn are **ignored** and counted; that count
+  must stay 0. Old audio can never play.
+* The answer bubble is greyed out: *"stopped – interrupted by you in 5 ms"*.
+* The browser measures the **cancellation time** and reports it: *time the sound stopped − capture time of the
+  audio chunk that confirmed your speech*. Both are on the browser's own clock, so the result is exact.
+
+### 10.5 Understanding "Stop. Give me only the short answer."
+
+After an interruption, the conversation memory contains the cut answer marked **[interrupted]**, and Gemini gets a
+note: *"the user just interrupted your answer to '…'"*. A new rule in its instructions says: if they ask for a shorter
+answer, answer **the interrupted question** again in one sentence.
+
+**Bug we found with the benchmark:** later in a long test session, Gemini started giving one-sentence answers even to
+"tell me a long story". Those answers had **finished generating** but were **still playing** when the robot
+interrupted. The sound stopped correctly, but the memory didn't record the interruption (the answer was already
+"done"), so Gemini replied just "Got it." Fixes:
+1. An interruption during playback now marks the answer interrupted, even if generation had finished.
+2. The instructions now say: stories, lists and explanations get several sentences, even if earlier answers were short.
+
+After the fix, **20 of 20** "short answer" follow-ups were correct one-sentence answers to the interrupted question.
+
+### 10.6 Echo: the main risk
+
+With laptop **speakers**, the microphone can hear the assistant's own voice. The VAD can't tell whose voice it is, so
+the assistant might **interrupt itself**. Protections:
+* Chrome's built-in **echo cancellation** (switched on for the microphone) removes most of it.
+* If the "interruption" turns out to be the assistant's own words, the echo guard (Phase 3) ignores it.
+* **Headphones** solve it completely: use them for the demo.
+* `BARGE_IN=0` in `.env` switches barge-in off.
+
+### 10.7 Results (20 interruptions, real Gemini, `tools/bargein_benchmark.py`)
+
+| What | Median | Worst |
+|---|---|---|
+| **Cancellation time** (speech confirmed → sound stopped) | **4.8 ms** | 6.1 ms |
+| From the first moment you spoke (includes the 160 ms confirmation) | 165 ms | 166 ms |
+| Gemini + voice cancelled on the server | 3.2 ms | 4.5 ms |
+| Under 150 ms | **20 / 20** | |
+| Old audio received after the stop | **0 chunks** | |
+
+This was measured on one laptop (localhost). In the browser, the sound also needs one tiny audio buffer plus the
+speaker's output delay (usually 10–40 ms) to go silent, and over Wi-Fi add a few ms of network time. That's still far
+below 150 ms.
+
+### 10.8 Fixing wrong transcripts (found in your real test)
+
+In your Chrome test, *"Can you tell me about the India vs Sri Lanka match today?"* became *"India was says
+streama"*, and Gemini answered nonsense. The cause was the **speech model**: it was trained mostly on American
+audiobook voices, so it struggled with Indian-accented English and a laptop microphone.
+
+**How we chose a fix, by measuring:** we generated 42 test questions with the Mac's **Indian-English voices**
+(Aman, Rishi, Tara), added background noise, and compared 5 models:
+
+| Model | Words wrong | Time per question |
+|---|---|---|
+| Zipformer (old) | 15.3 % | 90 ms |
+| Whisper base | 6.1 % | 134 ms |
+| Whisper small | 5.4 % | 426 ms (too slow) |
+| Moonshine base | 6.8 % | 53 ms (but worse with more noise: 11.6 %) |
+| **Parakeet 0.6B** | **5.8 %** (hard test 7.0 %) | **84–97 ms** |
+
+**The fix: two models working together.** The old streaming model stays for the **live captions** (fast, but only
+a preview). **Parakeet** makes the **final transcript** that Gemini answers. It runs at the 160 ms pause and takes
+~85 ms, so it's ready before the 400 ms end of speech, and the answer isn't delayed.
+
+We also found that **Chrome was using an old cached `app.js`** (the Barge-in tile still said "Phase 4"). The server
+now tells the browser to re-check the page files on every load.
+
+**Not fixable with speech models:** Gemini has no internet access here, so questions about *today's* match can't be
+answered with current facts.
+
+### 10.9 Testing
+
+* **9 automatic tests** (`tests/test_phase4.py`): the urgent queue and audio deletion, interrupting while speaking and
+  while thinking, no interruption after the answer ended, the playback estimate, **5 interruptions in a row without
+  mixed answers**, the on/off switch, interrupting a finished answer that is still playing, and a full WebSocket run
+  with the real speech-to-text.
+* We also checked that closing the browser tab **in the middle of an answer** shuts the session down cleanly on
+  the real server.
+
+---
+
+## 11. The complete flow, start to finish
 
 ```
 1.  You run:  python run.py
@@ -689,13 +817,14 @@ control is the **tail** (the slow cases) and **correctness** (never answering th
 12. Browser measures TTFAB + first sound → reports them to the server → saved in reports/turns.jsonl
 13. Scene changes → keyframe → Gemini describes it → memory updated → panel (chat card only at the start)
 14. Every second → server sends stats (queues, drops, latency, answer timings) → right panel numbers
-15. You press STOP → camera/mic off → session closed cleanly
-16. You close the tab → 5 s later → server stops by itself
+15. You talk while it answers → barge_in (urgent) → sound stops in ~5 ms → AI work cancelled → your new turn
+16. You press STOP → camera/mic off → session closed cleanly
+17. You close the tab → 5 s later → server stops by itself
 ```
 
 ---
 
-## 11. Problems we hit and how we fixed them
+## 12. Problems we hit and how we fixed them
 
 These are worth learning from: real engineering is mostly finding and fixing problems like these.
 
@@ -721,10 +850,15 @@ These are worth learning from: real engineering is mostly finding and fixing pro
 | Tests used the real Gemini key | Tests start the real server | `tests/conftest.py` blanks the keys; tests use a fake AI |
 | Speech models would have been uploaded to GitHub (~140 MB) | `.gitignore` only covered `models/*.onnx` | Ignore the whole `models/` folder |
 | Model download failed once (network hiccup) | No retry | The downloader now retries up to 4 times |
+| A stop message could wait behind queued audio | One single outgoing queue | Urgent lane + delete the cancelled answer's queued audio |
+| "Stop, short answer" got just "Got it." | Interrupting a *finished but still playing* answer wasn't remembered | Mark it interrupted anyway; clearer instructions |
+| Test robot waited for the wrong turn | Turn numbers skip when an early start is dropped | Tests read the real turn numbers |
+| Real speech recognised wrongly ("India was says streama") | Speech model trained on American audiobooks | Compared 5 models on Indian-English voices; Parakeet makes the final transcript (15.3 % → ~6 % word errors) |
+| Browser ran old page code after an update | Chrome cached `app.js` | Server sends `Cache-Control: no-cache` |
 
 ---
 
-## 12. Numbers we measured (all real, none made up)
+## 13. Numbers we measured (all real, none made up)
 
 ### Phase 1
 
@@ -767,25 +901,33 @@ These are worth learning from: real engineering is mostly finding and fixing pro
 | Under 500 ms | **5 / 25** (earlier runs: 3 / 25 and 0 / 25) | | |
 | Questions heard exactly | 17 / 25 | | |
 
+### Phase 4: 20 interruptions, real Gemini
+
+| What | Median | Worst |
+|---|---|---|
+| **Cancellation time** (speech confirmed → sound stopped) | **4.8 ms** | 6.1 ms |
+| Under 150 ms | **20 / 20** | |
+| Old audio after the stop | **0** | |
+
 > **Why is 1.5 s for Gemini OK when the target is 0.5 s?** Because the description happens **in the
 > background, when the scene changes**, not when you ask a question. When you ask, the answer AI in Phase 3 reads
 > the **already-prepared text**, so the vision delay is not on the critical path.
 
 ---
 
-## 13. What comes next
+## 14. What comes next
 
-**Decision pending: a faster answer model** to reach TTFAB < 500 ms (Groq cloud, a local Ollama model, or keep
-Gemini and report the real ~1 s).
+All four phases are built and measured. Still open:
 
-**Phase 4: barge-in.** If you start talking while the assistant speaks, stop its voice and cancel the AI work
-within **150 ms**, then listen to you.
-
-**At the end:** benchmark report, architecture document, final README and the demo video.
+* **Decision: a faster answer model** to reach TTFAB < 500 ms (Groq cloud, a local Ollama model, or keep Gemini and
+  report the real ~0.6–1.1 s).
+* **Optional improvement round:** better transcript comparison, TTFAB measured from the actual end of speech to the
+  first *audible* sound, all 8 stages in one table.
+* **Final deliverables:** one combined benchmark report, final README, and the **demo video** (all 6 scenarios).
 
 ---
 
-## 14. Glossary: words you should know
+## 15. Glossary: words you should know
 
 | Word | Meaning |
 |---|---|
@@ -815,6 +957,9 @@ within **150 ms**, then listen to you.
 | **Context** | The background information we give an AI with a question |
 | **TTFAB** | Time To First Audio Byte: from when you stop talking to when the reply sound starts (Phase 3 target < 500 ms) |
 | **Barge-in** | Interrupting the assistant while it speaks (Phase 4) |
+| **Urgent lane / priority queue** | A queue where important messages (like "stop") overtake the others |
+| **Stale audio** | Audio from an answer that was already cancelled; it must never play |
+| **Cancellation time** | From "your speech was confirmed" to "the assistant's sound stopped" |
 | **.env** | A private file with settings and secret keys, never uploaded |
 | **venv (.venv)** | A private folder of Python libraries just for this project |
 | **Synthetic data** | Computer-generated test data where we know the right answer |
@@ -831,7 +976,7 @@ within **150 ms**, then listen to you.
 
 ---
 
-## 15. How to explain this project in 1 minute
+## 16. How to explain this project in 1 minute
 
 > "It's a real-time voice assistant that can see through the webcam. The browser streams the microphone in 32 ms
 > chunks and camera frames over one WebSocket to a Python FastAPI server. On the server, the Silero VAD model
@@ -845,4 +990,6 @@ within **150 ms**, then listen to you.
 > it sentence by sentence while the rest is still being written. We even start the answer early, before we're
 > sure you've finished, and throw it away if you keep talking. Our own steps take only a few hundred
 > milliseconds; Gemini's first word is the slow part, so we measure about 1 second today instead of the 0.5 s
-> target, and we report that honestly. Phase 4 lets you interrupt the assistant while it speaks."
+> target, and we report that honestly. You can also interrupt it at any moment: as soon as speech is confirmed, an
+> urgent stop message overtakes all queued audio, the browser goes silent in about 5 ms, Gemini and the voice are
+> cancelled, and the assistant answers your new words, remembering what it was interrupted on."

@@ -1,6 +1,15 @@
 """Speech recognition (ASR): local, streaming, no API key.
 
-Model: a streaming Zipformer transducer (sherpa-onnx, int8, ~73 MB, English, trained on
+Two models work together:
+
+  * LIVE CAPTIONS – a streaming Zipformer transducer turns audio into words while you
+    speak (cheap, but weak on accents: "Sri Lanka" -> "she lanca").
+  * FINAL TRANSCRIPT – a more accurate non-streaming model (default: NVIDIA Parakeet
+    TDT 0.6B v2, int8) transcribes the whole utterance in ~85 ms when you pause. This is
+    the text the answer model receives. Measured on 42 Indian-English test questions with
+    noise: word error rate 15.3 % (Zipformer) -> ~6 % (Parakeet / Whisper base).
+
+Streaming model details: a Zipformer transducer (sherpa-onnx, int8, ~73 MB, English, trained on
 LibriSpeech). We tried a smaller 20M-parameter model first: it lost the first words of
 many questions ("What device am I holding" -> "I holding"), so it was replaced.
 It turns audio into words *while* the user is still speaking, so when the
@@ -43,6 +52,54 @@ _QUESTION_WORDS = {
 }
 
 
+# Accurate non-streaming models for the final transcript (sherpa-onnx, int8).
+FINAL_MODELS: dict[str, dict] = {
+    "parakeet": {"repo": "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", "kind": "transducer",
+                 "files": {"encoder": "encoder.int8.onnx", "decoder": "decoder.int8.onnx",
+                           "joiner": "joiner.int8.onnx", "tokens": "tokens.txt"}},
+    "whisper-base": {"repo": "sherpa-onnx-whisper-base.en", "kind": "whisper",
+                     "files": {"encoder": "base.en-encoder.int8.onnx", "decoder": "base.en-decoder.int8.onnx",
+                               "tokens": "base.en-tokens.txt"}},
+    "moonshine-base": {"repo": "sherpa-onnx-moonshine-base-en-int8", "kind": "moonshine",
+                       "files": {"preprocessor": "preprocess.onnx", "encoder": "encode.int8.onnx",
+                                 "uncached_decoder": "uncached_decode.int8.onnx",
+                                 "cached_decoder": "cached_decode.int8.onnx", "tokens": "tokens.txt"}},
+}
+_EDGE_PAD_S = 0.3  # silence around the utterance for the final model
+
+
+def load_final_recognizer(models_dir: Path, name: str, threads: int = 4):
+    """Download (first run) and load the accurate final-transcript model; None if disabled."""
+    import sherpa_onnx
+
+    spec = FINAL_MODELS.get(name)
+    if spec is None:
+        return None
+    d = models_dir / spec["repo"]
+    f = {k: str(download(_HF.format(model=spec["repo"], file=v), d / v)) for k, v in spec["files"].items()}
+    if spec["kind"] == "transducer":
+        return sherpa_onnx.OfflineRecognizer.from_transducer(
+            encoder=f["encoder"], decoder=f["decoder"], joiner=f["joiner"], tokens=f["tokens"],
+            model_type="nemo_transducer", num_threads=threads)
+    if spec["kind"] == "whisper":
+        return sherpa_onnx.OfflineRecognizer.from_whisper(
+            encoder=f["encoder"], decoder=f["decoder"], tokens=f["tokens"], language="en", task="transcribe",
+            num_threads=threads)
+    return sherpa_onnx.OfflineRecognizer.from_moonshine(
+        preprocessor=f["preprocessor"], encoder=f["encoder"], uncached_decoder=f["uncached_decoder"],
+        cached_decoder=f["cached_decoder"], tokens=f["tokens"], num_threads=threads)
+
+
+def tidy(text: str) -> str:
+    """Clean a transcript: upper-case model output is normalised; cased text keeps its capitals."""
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    if text.upper() == text:
+        return normalize(text)
+    return text[0].upper() + text[1:]
+
+
 def ensure_asr_model(models_dir: Path, name: str) -> dict[str, Path]:
     d = models_dir / name
     suffix = _SUFFIX.get(name, "")
@@ -69,8 +126,11 @@ class ASRModel:
         import sherpa_onnx
 
         files = ensure_asr_model(models_dir, cfg.asr_model)
-        self.name = cfg.asr_model
         self.sample_rate = sample_rate
+        self.final = load_final_recognizer(models_dir, cfg.asr_final_model) if cfg.asr_final_model != "none" else None
+        self.final_name = cfg.asr_final_model if self.final is not None else None
+        self.name = f"{cfg.asr_model} (captions) + {self.final_name} (final)" if self.final else cfg.asr_model
+        self._edge = np.zeros(int(_EDGE_PAD_S * sample_rate), dtype=np.float32)
         self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
             tokens=str(files["tokens"]),
             encoder=str(files["encoder"]),
@@ -92,6 +152,15 @@ class ASRModel:
     def _decode(self, stream) -> None:
         while self.recognizer.is_ready(stream):
             self.recognizer.decode_stream(stream)
+
+    def transcribe_final_blocking(self, pcm: np.ndarray) -> str:
+        """The accurate transcript of a whole utterance (falls back to the streaming model)."""
+        if self.final is None:
+            return self.transcribe_blocking(pcm)
+        s = self.final.create_stream()
+        s.accept_waveform(self.sample_rate, np.concatenate([self._edge, _to_float(pcm), self._edge]))
+        self.final.decode_stream(s)
+        return tidy(s.result.text)
 
     def transcribe_blocking(self, pcm: np.ndarray) -> str:
         """Whole-utterance transcription (used by tests and the speculative snapshot)."""
@@ -133,12 +202,15 @@ class Transcriber:
         return await self._run(lambda: normalize(self.m.recognizer.get_result(self.stream)))
 
     async def snapshot(self) -> str:
-        """Transcript of everything heard so far, without ending the live stream."""
+        """Accurate transcript of everything heard so far (used for the early answer)."""
         audio = np.concatenate(self._audio) if self._audio else np.zeros(0, np.int16)
-        return await self._run(self.m.transcribe_blocking, audio)
+        return await self._run(self.m.transcribe_final_blocking, audio)
 
     async def finish(self) -> str:
         self._finished = True
+        if self.m.final is not None:
+            audio = np.concatenate(self._audio) if self._audio else np.zeros(0, np.int16)
+            return await self._run(self.m.transcribe_final_blocking, audio)
 
         def done() -> str:
             self.stream.accept_waveform(self.m.sample_rate, self.m._padding)

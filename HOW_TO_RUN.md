@@ -84,7 +84,7 @@ This is **one command** on every system:
 | **macOS** | `python3 run.py` | `./start.command` |
 | **Linux** | `python3 run.py` | `./start.command` |
 
-### What happens the first time (about 5–10 minutes, once)
+### What happens the first time (about 5–15 minutes, once)
 
 ```
 Python 3.11+ found
@@ -93,9 +93,10 @@ creates a private environment in the folder .venv
    ↓
 installs the libraries from requirements.txt   (FastAPI, OpenCV, ONNX Runtime, Gemini SDK, speech tools …)
    ↓
-starts the server and downloads the speech models into models/  (~150 MB, once):
+starts the server and downloads the speech models into models/  (~800 MB, once):
    • speech detection (Silero VAD, 2 MB)
-   • speech-to-text (Zipformer, 73 MB)
+   • live captions (Zipformer, 73 MB)
+   • accurate speech-to-text (Parakeet, 660 MB)  – lighter option: ASR_FINAL_MODEL=whisper-base in .env
    • voice (Piper "lessac", 63 MB)
    ↓
 starts the server  →  opens Chrome at http://127.0.0.1:8000
@@ -127,7 +128,9 @@ The server will stop automatically when you close the browser tab.
    * Your words appear in a voice bubble as you speak.
    * About a second after you stop, the answer is typed out **and spoken**.
    * Ask follow-ups like *"What is its purpose?"*. The assistant remembers the conversation.
-6. The right panel shows **"What the assistant sees"** and the timings (**TTFAB**, **First sound**).
+   * **Interrupt it any time** by just talking, e.g. *"Stop. Give me only the short answer."* It goes quiet at
+     once and answers your new words.
+6. The right panel shows **"What the assistant sees"** and the timings (**TTFAB**, **First sound**, **Barge-in**).
 7. Press **Stop** to turn off the camera and mic.
 
 Without a Gemini key, you still get speech detection, live captions and camera filtering, but no answers.
@@ -149,6 +152,7 @@ The left sidebar keeps your chat history (in your browser only). **New chat** st
 | Start without opening a browser | `python run.py --no-browser` | `python3 run.py --no-browser` |
 | Run the automated tests | `.venv\Scripts\python -m pytest -q` | `.venv/bin/python -m pytest -q` |
 | Run the vision benchmark | `.venv\Scripts\python tools\vision_benchmark.py` | `.venv/bin/python tools/vision_benchmark.py` |
+| Run the barge-in benchmark (app must be running) | `.venv\Scripts\python tools\bargein_benchmark.py` | `.venv/bin/python tools/bargein_benchmark.py` |
 | Run the answer-speed benchmark (app must be running) | `.venv\Scripts\python tools\turn_benchmark.py` | `.venv/bin/python tools/turn_benchmark.py` |
 | Summary of your own questions' timings | `.venv\Scripts\python -m backend.evaluation.benchmark` | `.venv/bin/python -m backend.evaluation.benchmark` |
 
@@ -168,7 +172,10 @@ The left sidebar keeps your chat history (in your browser only). **New chat** st
 | The answer says "answers need a Gemini key" | Same: add `GEMINI_API_KEY` to `.env` and restart |
 | "Gemini rate limit reached" / "high demand" | Google's free tier is busy. Wait a minute and ask again |
 | The assistant answers its own voice / talks to itself | Use headphones, or turn the speaker volume down |
-| The first start takes long or the browser doesn't open | The first start downloads ~150 MB of speech models. Wait, then open `http://127.0.0.1:8000` |
+| The assistant stops talking by itself after a moment | Its own voice from the speakers counted as an interruption. Use headphones, or set `BARGE_IN=0` in `.env` |
+| The first start takes long or the browser doesn't open | The first start downloads ~800 MB of speech models. Wait, then open `http://127.0.0.1:8000` |
+| My words are recognised wrongly | Speak clearly, close to the mic, in a quiet room. The live caption is only a preview; the final text (shown when you stop) is more accurate |
+| The page looks old after an update | Reload the page once (Cmd/Ctrl + R) |
 | No sound from the answer | Check the volume, and click anywhere on the page once (browsers block sound until you click) |
 | "Installing dependencies failed" | Check your internet connection and run the command again. It continues where it stopped |
 

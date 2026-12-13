@@ -33,6 +33,18 @@ Early starts are only made when the words so far look like a finished question
 (not ending in "the", "and", "of", …), at most a few times per utterance, so
 Gemini is not called for every short pause.
 
+Barge-in (Phase 4)
+------------------
+If the user starts speaking (VAD speech_start) while an answer is being generated
+or played, the answer is interrupted at once:
+  1. an URGENT "barge_in" message overtakes everything queued -> the browser stops
+     the sound immediately and ignores any later audio of that turn,
+  2. that answer's voice chunks still queued on the server are deleted,
+  3. the LLM stream and the TTS task are cancelled,
+  4. the new utterance is already being transcribed and becomes the next turn.
+The interrupted answer stays in the conversation memory, marked as interrupted,
+so "Stop. Give me only the short answer." is understood.
+
 Timing marks (server monotonic ms) are recorded for every turn; the browser
 reports first-byte and first-audible times, and each finished turn is appended
 to reports/turns.jsonl for the benchmark.
@@ -184,6 +196,8 @@ class Turn:
     pieces: int = 0
     audio_ms: float = 0.0
     transcribed: asyncio.Event = field(default_factory=asyncio.Event)
+    barged: bool = False  # interrupted by the user (Phase 4)
+    barge: dict[str, Any] = field(default_factory=dict)
 
     def mark(self, name: str) -> None:
         self.marks.setdefault(name, mono_ms())
@@ -210,6 +224,8 @@ class TurnPipeline:
         chat_id: Callable[[], str | None],
         turn_log: Path | None = None,
         session_id: str = "",
+        emit_urgent: EmitJSON | None = None,
+        purge_voice: Callable[[int], int] | None = None,
     ) -> None:
         self.cfg = cfg
         self.asr, self.llm, self.tts = asr, llm, tts
@@ -221,7 +237,9 @@ class TurnPipeline:
         self.chat_id = chat_id
         self.turn_log = turn_log
         self.session_id = session_id
-
+        self.emit_urgent = emit_urgent or emit
+        self.purge_voice = purge_voice
+        self._playback: dict[int, str] = {}  # turn id -> "playing" / "ended", reported by the browser
         self._tx: Transcriber | None = None
         self._utterance_id: str | None = None
         self._chunks_since_partial = 0
@@ -237,16 +255,18 @@ class TurnPipeline:
         self.counters = {"questions": 0, "answered": 0, "empty": 0, "errors": 0,
                          "speculative_started": 0, "speculative_used": 0, "speculative_discarded": 0,
                          "speculative_skipped_incomplete": 0, "speculative_mismatch": 0,
-                         "superseded": 0, "echo_ignored": 0}
+                         "superseded": 0, "echo_ignored": 0, "barge_ins": 0}
 
     @property
     def enabled(self) -> bool:
         return self.asr is not None
 
     # ------------------------------------------------------------------ speech listener (audio task)
-    def speech_started(self, pre_roll: list[np.ndarray]) -> None:
+    def speech_started(self, pre_roll: list[np.ndarray], trigger=None) -> None:
         if self.asr is None:
             return
+        if self.cfg.barge_in and (busy := self._busy_turn()) is not None:
+            self._barge_in(busy, trigger)
         self._tx = self.asr.transcriber()
         self._chunks_since_partial = 0
         self._last_partial = ""
@@ -281,6 +301,94 @@ class TurnPipeline:
 
     def speech_resumed(self) -> None:
         self._discard_spec()
+
+    # ------------------------------------------------------------------ barge-in (Phase 4)
+    def _busy_turn(self) -> Turn | None:
+        """The answer the user would be interrupting: still being generated, or still playing."""
+        t = self._active
+        if t is None or t.cancelled:
+            return None
+        if not t.done:
+            return t  # thinking or speaking while text/audio is still being produced
+        state = self._playback.get(t.id)
+        if state == "playing":
+            return t
+        if state == "ended":
+            return None
+        # No report from the browser (e.g. headless client): estimate from the audio length.
+        sent = t.marks.get("first_audio_sent")
+        if sent is not None and mono_ms() < sent + t.audio_ms + self.cfg.playback_margin_ms:
+            return t
+        return None
+
+    def _barge_in(self, turn: Turn, trigger) -> None:
+        start = mono_ms()
+        speaking = "first_audio_sent" in turn.marks
+        turn.barged = True
+        turn.mark("barge_in")
+        self.counters["barge_ins"] += 1
+        # 1. Tell the browser first, ahead of anything already queued.
+        self.emit_urgent({
+            "type": "barge_in",
+            "turn": turn.id,
+            "while": "speaking" if speaking else "thinking",
+            "trigger_client_ts": getattr(trigger, "client_ts", None),
+            "server_ts": now_ms(),
+        })
+        # 2. Delete this answer's audio that has not left the server yet.
+        purged = self.purge_voice(turn.id) if self.purge_voice else 0
+        turn.held.clear()
+        # 3. Cancel generation (LLM stream + TTS task). If generation had already finished and only
+        #    the playback was cut, still record in the conversation that this answer was interrupted.
+        if turn.done:
+            if turn.question:
+                self.conversations.get(self.chat_id()).mark_interrupted(turn.question)
+            self.emit({"type": "turn.cancelled", "turn": turn.id, "reason": "interrupted"})
+            if turn.answer:
+                self._last_answer = turn.answer
+                self._last_answer_until = mono_ms() + 1500
+        self._cancel(turn, "interrupted")
+        turn.barge.update({"while": turn.barge.get("while") or ("speaking" if speaking else "thinking"),
+                           "purged_chunks": purged})
+        log.info("[%s] barge-in: interrupted turn %d while %s (%d queued chunks deleted)",
+                 self.session_id, turn.id, "speaking" if speaking else "thinking", purged)
+        self._spawn(self._measure_cancel(turn, start))
+
+    async def _measure_cancel(self, turn: Turn, start: float) -> None:
+        if turn.task is not None:
+            await asyncio.gather(turn.task, return_exceptions=True)
+        ms = round(mono_ms() - start, 2)
+        turn.barge["generation_cancel_ms"] = ms
+        self.stats.record("barge_in_generation_cancel_ms", ms)
+        self.emit({"type": "barge_in.done", "turn": turn.id, "generation_cancel_ms": ms,
+                   "purged_chunks": turn.barge.get("purged_chunks", 0)})
+
+    def on_playback(self, msg: dict[str, Any]) -> None:
+        try:
+            turn = int(msg.get("turn"))
+        except (TypeError, ValueError):
+            return
+        if msg.get("state") in ("playing", "ended"):
+            self._playback[turn] = msg["state"]
+            while len(self._playback) > 50:  # bounded
+                self._playback.pop(next(iter(self._playback)))
+
+    def on_barge_in_metrics(self, msg: dict[str, Any]) -> None:
+        turn = self._turns.get(int(msg.get("turn", -1)))
+        if turn is None:
+            return
+        for k in ("stop_ms", "audible_stop_ms", "stale_chunks_ignored"):
+            v = msg.get(k)
+            if isinstance(v, (int, float)):
+                turn.barge[k] = round(float(v), 1)
+        if "stop_ms" in turn.barge:
+            self.stats.record("barge_in_stop_ms", turn.barge["stop_ms"])
+        if turn.logged:  # the answer was already logged (it finished generating before the interruption)
+            self._append_log({"type": "barge_in", "session": self.session_id, "turn": turn.id,
+                              "question": turn.question, "barge_in": turn.barge})
+        else:
+            self._log_turn(turn)
+        self._turns.pop(turn.id, None)
 
     # ------------------------------------------------------------------ VAD end (session)
     async def on_speech_end(self, forced: bool = False) -> None:
@@ -362,7 +470,11 @@ class TurnPipeline:
         if turn.released:
             self.emit({"type": "turn.cancelled", "turn": turn.id, "reason": reason})
             self._remember(turn, interrupted=True)
-            self._log_turn(turn)
+            if turn.answer:  # its voice may still echo for a moment
+                self._last_answer = turn.answer
+                self._last_answer_until = mono_ms() + 1500
+            if not turn.barged:  # barged turns are logged once the browser reports its timings
+                self._log_turn(turn)
         else:
             self._turns.pop(turn.id, None)
 
@@ -590,7 +702,7 @@ class TurnPipeline:
 
     def _public_marks(self, turn: Turn) -> dict[str, float | None]:
         names = ("pause", "asr_final", "asr_verified", "llm_request", "llm_first_token", "first_piece",
-                 "tts_first_chunk", "first_audio_sent", "llm_done", "done")
+                 "tts_first_chunk", "first_audio_sent", "llm_done", "done", "barge_in")
         return {n: turn.since_end(n) for n in names}
 
     # ------------------------------------------------------------------ browser timings
@@ -625,14 +737,21 @@ class TurnPipeline:
             "client_ms": turn.client,
             "pieces": turn.pieces,
             "audio_ms": round(turn.audio_ms),
+            "barge_in": turn.barge or None,
         }
+        self._append_log(rec)
+        if not turn.barged:
+            self._turns.pop(turn.id, None)  # barged turns stay until the browser reports its timings
+
+    def _append_log(self, rec: dict[str, Any]) -> None:
+        if self.turn_log is None:
+            return
         try:
             self.turn_log.parent.mkdir(parents=True, exist_ok=True)
             with open(self.turn_log, "a") as f:
                 f.write(json.dumps(rec) + "\n")
         except OSError:
             log.exception("could not write %s", self.turn_log)
-        self._turns.pop(turn.id, None)
 
     def snapshot(self) -> dict[str, Any]:
         return {

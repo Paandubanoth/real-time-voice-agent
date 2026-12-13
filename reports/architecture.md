@@ -9,7 +9,8 @@ Contents
 3. [Phase 1: audio → speech detection](#3-phase-1-audio--speech-detection)
 4. [Phase 2: camera → visual memory](#4-phase-2-camera--visual-memory)
 5. [Phase 3: one question → spoken answer (timeline)](#5-phase-3-one-question--spoken-answer-timeline)
-6. [Where every piece lives (files)](#6-where-every-piece-lives-files)
+6. [Phase 4: barge-in (interrupting)](#6-phase-4-barge-in-interrupting)
+7. [Where every piece lives (files)](#7-where-every-piece-lives-files)
 
 ---
 
@@ -195,7 +196,45 @@ flowchart LR
 
 ---
 
-## 6. Where every piece lives (files)
+## 6. Phase 4: barge-in (interrupting)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 🧑 You
+    participant B as 🖥️ Browser (player)
+    participant S as 🐍 Server (Session)
+    participant G as ☁️ Gemini stream
+    participant T as 🔊 Piper task
+
+    Note over B,T: assistant is answering (thinking or speaking)
+    U->>B: start talking over it
+    B->>S: audio chunks (32 ms) – mic never stops
+    Note over S: VAD confirms speech (160 ms) + an answer is running → BARGE-IN
+    S-->>B: "barge_in" on the URGENT lane (overtakes queued audio)
+    B->>B: stop all sound now · ignore old turn's chunks
+    S->>S: delete the old answer's queued audio
+    S-xG: cancel stream
+    S-xT: cancel task
+    S-->>B: barge_in.done (generation cancelled in ~3 ms)
+    B->>S: barge_in.client (stopped in ~5 ms)
+    Note over S: your words → transcript → new turn (memory: previous answer "interrupted")
+```
+
+```mermaid
+flowchart LR
+    Q["Outbox (one per user)"] --> U2["URGENT lane<br/>barge_in"]
+    Q --> N["Normal lane<br/>events + voice chunks (tagged with turn)"]
+    Q --> D["Droppable<br/>meters / stats"]
+    U2 --> SEND["Sender → WebSocket<br/>urgent first"]
+    N --> SEND
+    D --> SEND
+    X["Barge-in"] -. "purge voice of turn N" .-> N
+```
+
+---
+
+## 7. Where every piece lives (files)
 
 ```mermaid
 flowchart TB
@@ -209,7 +248,8 @@ flowchart TB
         subgraph ST["streaming/"]
             s1["protocol.py<br/>13-byte header"]
             s2["websocket_manager.py<br/>Session + tasks"]
-            s3["pipeline.py<br/>turn pipeline"]
+            s3["pipeline.py<br/>turn pipeline + barge-in"]
+            s4["outbox.py<br/>priority queue"]
         end
         subgraph IN["ingestion/ (Phase 1)"]
             i1["audio_stream.py"]
@@ -237,7 +277,7 @@ flowchart TB
     i1 --> i2
     i3 --> v2
     v2 --> v1 & v3 & v4
-    s2 --> s3
+    s2 --> s3 & s4
     s3 --> a1 & a2 & a3 & a4
 ```
 
@@ -248,5 +288,6 @@ flowchart TB
 | Phase 1 | `ingestion/*` | audio chunks → Silero VAD → speech start / pause / end |
 | Phase 2 | `vision/*` | frame filter → keyframes → Gemini description → visual memory |
 | Phase 3 | `intelligence/*`, `streaming/pipeline.py` | ASR → context → Gemini (streaming) → pieces → TTS → voice chunks |
-| Measurement | `evaluation/*`, `tools/*`, `tests/*` | timings, benchmarks, 43 automatic tests |
+| Phase 4 | `streaming/pipeline.py`, `streaming/outbox.py`, `frontend/app.js` | barge-in: urgent stop, purge queued audio, cancel Gemini + Piper, drop stale chunks |
+| Measurement | `evaluation/*`, `tools/*`, `tests/*` | timings, benchmarks, 57 automatic tests |
 | Launcher | `run.py`, `start.command`, `start.bat` | one-command setup and start on any OS |

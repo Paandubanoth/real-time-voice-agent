@@ -95,16 +95,16 @@ class FakeTTS:
         yield np.zeros(1600, np.int16)  # 100 ms per piece
 
 
-def make_pipeline(asr, llm, tts=None, speculative=True):
+def make_pipeline(asr, llm, tts=None, speculative=True, barge_in=True, **kw):
     from dataclasses import replace
 
-    cfg = replace(settings.intelligence, speculative=speculative)
+    cfg = replace(settings.intelligence, speculative=speculative, barge_in=barge_in)
     events: list[dict] = []
     voice: list[bytes] = []
     stats = LatencyStats()
     vision = VisionPipeline(settings.vision, stats, None, lambda m: None)
     p = TurnPipeline(cfg, asr, llm, tts or FakeTTS(), vision, ConversationStore(), stats,
-                     events.append, voice.append, lambda: "chat-1", None, "test")
+                     events.append, voice.append, lambda: "chat-1", None, "test", **kw)
     return p, events, voice
 
 
@@ -291,10 +291,10 @@ def test_follow_up_question_gets_conversation_history_and_repeat_questions_are_a
     assert "USER SAID: What is its purpose?" in second[-1]
 
 
-def test_new_question_replaces_unfinished_answer():
+def test_new_question_replaces_unfinished_answer_when_barge_in_is_off():
     async def run():
         llm = FakeLLM(answer="word " * 200, delay=0.02)
-        p, events, voice = make_pipeline(FakeASR(["Tell me a long story", "Stop, short answer"]), llm)
+        p, events, voice = make_pipeline(FakeASR(["Tell me a long story", "Stop, short answer"]), llm, barge_in=False)
         await speak(p)
         await wait_for(events, "turn.text")
         await speak(p)
@@ -368,8 +368,8 @@ def test_websocket_question_to_spoken_answer():
         finally:
             app.state.intelligence.llm = None
 
-    assert [s["question"] for s in starts] == ["What device am I holding right now?",
-                                               "Tell me what you can see on the table"]
+    assert [s["question"].rstrip(".?") for s in starts] == ["What device am I holding right now",
+                                                            "Tell me what you can see on the table"]
     assert all(d["answer"] == llm.answer for d in done)
     assert voice_turns == {s["turn"] for s in starts}
     assert "What device am I holding right now?" in [m.text for m in llm.calls[1]]  # memory of turn 1
@@ -493,3 +493,22 @@ def test_first_words_are_spoken_when_the_answer_stream_stalls():
     assert first_audio < 0.6  # did not wait for the stalled rest of the sentence
     assert p.counters["first_piece_stall_flush"] == 1
     assert [e for e in events if e["type"] == "turn.done"][0]["answer"] == "You've been holding a phone the whole time."
+
+
+def test_final_transcript_model_handles_indian_english(asr):
+    """The accurate final model (Parakeet) must get names like 'Sri Lanka' right, which the
+    streaming caption model gets wrong. Uses the macOS Indian-English voice when available."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    if asr.final is None or not shutil.which("say"):
+        pytest.skip("needs the final ASR model and macOS `say`")
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "q.wav"
+        q = "Can you tell me about the India vs Sri Lanka match today?"
+        if subprocess.run(["say", "-v", "Rishi", "-o", str(f), "--data-format=LEI16@16000", q]).returncode:
+            pytest.skip("Indian-English voice not installed")
+        with wave.open(str(f)) as w:
+            pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+    assert asr.transcribe_final_blocking(pcm) == q

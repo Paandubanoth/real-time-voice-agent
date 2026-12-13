@@ -60,7 +60,7 @@
               <span class="chip">“What is its purpose?”</span>
               <span class="chip">“Stop. Give me only the short answer.”</span>
             </div>
-            <p class="phase-note">Phase 3: I answer out loud, as fast as I can. Use headphones so I don't hear my own voice.</p>
+            <p class="phase-note">I answer out loud – and you can interrupt me any time by just talking. Use headphones so I don't hear my own voice.</p>
           </div>
           <div class="thread" id="thread"></div>
         </section>
@@ -114,7 +114,7 @@
             <div class="tile" title="Silence needed to confirm you finished speaking"><span>End of speech</span><b id="m-eos">–</b></div>
             <div class="tile" title="Time to first audio byte: end of your question confirmed → first byte of the spoken answer arrives (target < 500 ms)"><span>TTFAB</span><b id="m-ttfab">–</b></div>
             <div class="tile" title="End of your question confirmed → the answer is actually audible (includes speaker output latency)"><span>First sound</span><b id="m-audible">–</b></div>
-            <div class="tile muted" title="Barge-in cancellation – Phase 4"><span>Barge-in</span><b id="m-bargein">Phase 4</b></div>
+            <div class="tile" title="Barge-in: your speech confirmed → the assistant's audio stopped in the browser (target < 150 ms)"><span>Barge-in</span><b id="m-bargein">–</b></div>
           </div>
         </div>
 
@@ -126,6 +126,9 @@
             <div><dt>First sound p50 / p95</dt><dd id="as-audible">–</dd></div>
             <div><dt>AI first word p50 (after end)</dt><dd id="as-llm">–</dd></div>
             <div><dt>Early start used / discarded</dt><dd id="as-spec">–</dd></div>
+            <div><dt>Interruptions (barge-in)</dt><dd id="as-barge">0</dd></div>
+            <div><dt>Barge-in stop p50 / p95</dt><dd id="as-barge-ms">–</dd></div>
+            <div><dt>Generation cancelled p50</dt><dd id="as-cancel-ms">–</dd></div>
             <div><dt>Speech recognition</dt><dd id="as-asr">–</dd></div>
             <div><dt>Answer model</dt><dd id="as-model">–</dd></div>
             <div><dt>Voice</dt><dd id="as-voice">–</dd></div>
