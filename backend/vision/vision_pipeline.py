@@ -51,6 +51,7 @@ class VisionPipeline:
         self.selector = KeyframeSelector(cfg, self.analyzer)
         self.memory = VisualMemory(cfg.keyframes_kept, cfg.changes_kept)
         self._fps: float | None = None
+        self._latest: VideoFrame | None = None  # newest decoded camera frame (for questions about "now")
         self._pending: Keyframe | None = None
         self._wake = asyncio.Event()
         self._last_call_mono = 0.0
@@ -63,6 +64,7 @@ class VisionPipeline:
 
     # ------------------------------------------------------------------ frames
     async def on_frame(self, frame: VideoFrame) -> None:
+        self._latest = frame
         loop = asyncio.get_running_loop()
         start = mono_ms()
         features = await loop.run_in_executor(None, self.analyzer.analyze, frame.image)
@@ -78,6 +80,20 @@ class VisionPipeline:
         # Arrival on the server -> decision made (queueing + decode + analysis).
         self.stats.record("frame_pipeline_ms", mono_ms() - frame.recv_mono)
         self._update_fps(frame.client_ts)
+
+    @property
+    def scene_changing(self) -> bool:
+        """True while the camera view is changing and no new keyframe has been chosen yet."""
+        return self.selector.state.value == "changing"
+
+    async def latest_frame_jpeg(self) -> bytes | None:
+        """The newest camera frame as a 512 px JPEG (used when the memory is not up to date)."""
+        frame = self._latest
+        if frame is None:
+            return None
+        loop = asyncio.get_running_loop()
+        jpeg, _thumb, _size = await loop.run_in_executor(None, self._encode, frame.image)
+        return jpeg
 
     def request_fresh(self, reason: str) -> None:
         """Make sure the next frame is checked against the keyframe with low thresholds."""

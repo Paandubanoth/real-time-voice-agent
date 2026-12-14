@@ -512,3 +512,33 @@ def test_final_transcript_model_handles_indian_english(asr):
         with wave.open(str(f)) as w:
             pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
     assert asr.transcribe_final_blocking(pcm) == q
+
+
+def test_transcript_check_allows_only_tiny_differences():
+    from backend.streaming.pipeline import same_words
+
+    assert same_words("Hey, what am holding?", "Hey, what am I holding?")  # small word dropped
+    assert same_words("Is the phone switched on?", "Is the phone switch on?")  # word ending
+    assert not same_words("What am I holding", "What am I holding now")  # real extra word
+    assert not same_words("Tell me about the phone", "Tell me about the laptop")  # different word
+    assert not same_words("What am I", "What am I holding")
+
+
+def test_live_camera_frame_is_sent_while_the_scene_is_changing():
+    """If the user lifts an object and asks at once, the memory is behind: the live frame must go along."""
+    from backend.ingestion.video_stream import VideoFrame
+    from backend.vision.frame_processor import SelectorState
+
+    async def run():
+        p, events, voice = make_pipeline(FakeASR(["What am I holding?"]), FakeLLM())
+        img = np.full((480, 640, 3), 120, np.uint8)
+        p.vision._latest = VideoFrame(1, 0.0, 0.0, img)
+        p.vision.selector.state = SelectorState.CHANGING
+        changing = await p._image_for_question()
+        p.vision.selector.state = SelectorState.STABLE
+        stable = await p._image_for_question()
+        return changing, stable
+
+    changing, stable = asyncio.run(run())
+    assert changing is not None and changing[:2] == b"\xff\xd8"  # a JPEG of the live frame
+    assert stable is None  # nothing to add when the view is stable and no keyframe exists yet

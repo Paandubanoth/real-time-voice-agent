@@ -169,9 +169,30 @@ def looks_complete(text: str) -> bool:
     return len(words) >= 2 and words[-1] not in _CONTINUATION
 
 
+# Small words that speech-to-text often adds or drops without changing the meaning of a question.
+_MINOR_WORDS = {"a", "an", "the", "i", "um", "uh", "hey", "so", "okay", "oh", "and", "is", "to", "do", "my", "just"}
+
+
 def same_words(a: str, b: str) -> bool:
-    """Equal apart from case and punctuation."""
-    return _WORD.findall(a.lower()) == _WORD.findall(b.lower())
+    """Same question? Ignores case and punctuation, and allows ONE tiny difference:
+    a small word added/dropped ("what am holding" / "what am I holding") or a word ending
+    ("switch" / "switched"). Any other difference counts as a different question."""
+    x, y = _WORD.findall(a.lower()), _WORD.findall(b.lower())
+    if x == y:
+        return True
+    if abs(len(x) - len(y)) == 1:  # one word added or dropped
+        longer, shorter = (x, y) if len(x) > len(y) else (y, x)
+        for i, w in enumerate(longer):
+            if longer[:i] + longer[i + 1:] == shorter:
+                return w in _MINOR_WORDS
+        return False
+    if len(x) == len(y):  # one word changed
+        diff = [(p, q) for p, q in zip(x, y) if p != q]
+        if len(diff) == 1:
+            p, q = diff[0]
+            short, long_ = sorted((p, q), key=len)
+            return len(short) >= 3 and long_.startswith(short) and len(long_) - len(short) <= 3
+    return False
 
 
 # --------------------------------------------------------------------------- one answer
@@ -566,7 +587,7 @@ class TurnPipeline:
         memory = self.vision.memory
         since = conv.last_question_ts or 0.0
         turn.changes = [c for ts, c in memory.changes if ts > since] if conv.last_question_ts else []
-        image = self._image_for_question()
+        image = await self._image_for_question()
         turn.image_attached = image is not None
         messages = conv.build(question, memory.context_text(now_ms()), turn.changes, turn.image_attached)
         self._send(turn, self._start_msg(turn))
@@ -660,7 +681,7 @@ class TurnPipeline:
 
     _REAL_CHANGES = ("initial", "scene_change", "timeout")
 
-    def _image_for_question(self) -> bytes | None:
+    async def _image_for_question(self) -> bytes | None:
         """Attach the newest camera frame only when the scene really changed and is not described yet.
 
         The image costs ~450 ms of extra model time, so it is skipped when the text is still valid:
@@ -668,16 +689,21 @@ class TurnPipeline:
         re-check made when the user started speaking (head movement etc.).
         """
         mem = self.vision.memory
+        # The view is changing right now (e.g. the user is lifting a phone): the memory is behind,
+        # so show the model the live camera frame.
+        if self.vision.scene_changing:
+            return await self.vision.latest_frame_jpeg()
         latest = mem.latest()
         if latest is None:
             return None
         if mem.current is None or mem.current.description is None:
-            return latest.jpeg  # nothing described yet (no vision model, or first description pending)
+            return await self.vision.latest_frame_jpeg() or latest.jpeg  # nothing described yet
         if latest.id == mem.current.id:
             return None
         newest_real = next((k for k in reversed(mem.keyframes) if k.reason in self._REAL_CHANGES), None)
         if newest_real is not None and newest_real.ts > mem.current.ts and newest_real.status != "described":
-            return latest.jpeg  # a real scene change happened after the current description
+            # A real change happened after the current description (not described yet, or Gemini failed).
+            return await self.vision.latest_frame_jpeg() or latest.jpeg
         return None
 
     def _remember(self, turn: Turn, interrupted: bool) -> None:

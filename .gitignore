@@ -10,3 +10,6 @@ reports/turns.jsonl
 recordings/
 .DS_Store
 reports/.bench_audio/
+
+# created by a VS Code extension, not part of this project
+.github/modernize/

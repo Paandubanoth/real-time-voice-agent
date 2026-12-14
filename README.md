@@ -8,6 +8,7 @@ Built for the Wipro Top Coder Challenge: *Real-Time Multimodal Voice Agent (Sub-
 * How to run it: [HOW_TO_RUN.md](HOW_TO_RUN.md)
 * Full explanation of the work, phase by phase: [WORKDONE.md](WORKDONE.md)
 * Architecture diagrams: [reports/architecture.md](reports/architecture.md)
+* All measurements: [reports/benchmark_report.md](reports/benchmark_report.md)
 
 ---
 
@@ -17,7 +18,7 @@ Built for the Wipro Top Coder Challenge: *Real-Time Multimodal Voice Agent (Sub-
 |---|---|---|---|
 | 1 | Stream microphone and camera to the server, detect speech | Done | 0 audio chunks lost, speech events in 1–5 ms |
 | 2 | Send only important camera frames to the AI, keep a visual memory | Done | 95–98 % of frames filtered, every real scene change caught |
-| 3 | Speech to text, AI answer, spoken reply, all streamed | Done, target not met | First audio after about 0.67 s (target was 0.5 s) |
+| 3 | Speech to text, AI answer, spoken reply, all streamed | Done, target not met | First audio after about 0.67 s in tests, 1.16 s in Chrome (target 0.5 s) |
 | 4 | Interrupt the assistant while it speaks | Done | Audio stops in about 5 ms (target 150 ms) |
 
 The 0.5 s target in Phase 3 is missed because the cloud AI (Gemini) alone needs about 0.5 s to send its first word.
@@ -78,8 +79,7 @@ Press **Start** and talk. Details are in [HOW_TO_RUN.md](HOW_TO_RUN.md).
 
 ## Results
 
-All numbers are measured. Full tables are in the `reports/` folder.
-The answer timings were measured before the final speech-to-text model (Parakeet) was added.
+All numbers are measured. Full tables are in [reports/benchmark_report.md](reports/benchmark_report.md).
 
 | Measurement | Result |
 |---|---|
@@ -87,10 +87,11 @@ The answer timings were measured before the final speech-to-text model (Parakeet
 | Camera frames filtered (real webcam) | 94.8 % |
 | Real scene changes caught (test video, 10 runs) | 40 of 40 |
 | Image tokens saved | about 97 % |
-| Time to first answer audio (25 questions, median) | 668 ms (best 406 ms, worst 908 ms) |
-| Answers under 500 ms | 5 of 25 |
+| Time to first answer audio, test program (25 questions, median) | 668 ms (best 406 ms, worst 908 ms) |
+| Answers under 500 ms (test program) | 5 of 25 |
+| Time to first answer audio, real use in Chrome (35 answers, median) | 1160 ms (heard after 1439 ms) |
 | Interruption: time until the audio stops (20 tests, median) | 4.8 ms |
-| Interruptions under 150 ms | 20 of 20 |
+| Interruptions under 150 ms | 20 of 20 (Chrome: 3–7 ms) |
 | Speech recognition errors on Indian-English test questions | 15.3 % with the old model, about 6 % now |
 
 ---

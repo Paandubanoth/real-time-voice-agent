@@ -95,9 +95,9 @@ class VisionConfig:
     refresh_pixel_frac: float = 0.04
     refresh_hist: float = 0.08
     # Frame-to-frame motion below this = camera/scene is still.
-    settle_motion_frac: float = 0.02
+    settle_motion_frac: float = field(default_factory=lambda: _env_float("VISION_SETTLE_MOTION", 0.05))
     settle_ms: int = field(default_factory=lambda: _env_int("VISION_SETTLE_MS", 400))
-    max_settle_wait_ms: int = 2000  # take the sharpest frame anyway if motion never stops
+    max_settle_wait_ms: int = field(default_factory=lambda: _env_int("VISION_MAX_WAIT_MS", 1200))  # take the sharpest frame anyway if motion never stops
     dark_mean: float = 12.0  # mean brightness below this = covered lens / no light
     # --- dynamic sampling (server tells the browser which capture rate to use) ---
     fps_idle: float = 2.0

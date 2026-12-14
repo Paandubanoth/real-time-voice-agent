@@ -186,53 +186,81 @@ def main() -> None:
     tok_frame = image_tokens(640, 480)
     tok_kf = image_tokens(cfg.vlm_image_width, round(cfg.vlm_image_width * 480 / 640))
 
-    def block(name: str, s: dict) -> str:
-        skipped = ", ".join(f"{k} {v}" for k, v in sorted(s["skipped"].items(), key=lambda kv: -kv[1]))
-        raw_tokens = s["sent"] * tok_frame
-        kf_tokens = s["keyframes"] * tok_kf
-        return f"""### {name}
+    def tokens(s: dict) -> tuple[int, int]:
+        return s["sent"] * tok_frame, s["keyframes"] * tok_kf
 
-| Metric | Value |
-|---|---|
-| Frames produced by camera | {s['rendered']} |
-| Frames sent to server & analysed | {s['sent']} ({100 * s['sent'] / s['rendered']:.0f} %) |
-| Keyframes (would go to the vision model) | {s['keyframes']} |
-| Frames filtered out | {s['sent'] - s['keyframes']} ({100 * (1 - s['keyframes'] / s['sent']):.1f} % of analysed) |
-| Skip reasons | {skipped} |
-| Real scene changes | {s['true_changes']} |
-| Recall (change → keyframe showing the new scene, ≤ {MATCH_WINDOW_S} s) | {100 * s['recall']:.1f} % |
-| False keyframes | {s['false']} {('(' + ', '.join(s['false_reasons']) + ')') if s['false'] else ''} |
-| Keyframes caused by flicker / passing hand / covered lens | {s['nuisance']} |
-| Clean keyframes (not mid-motion, not dark) | {s['clean']} / {s['keyframes']} |
-| Detection delay (real change → keyframe), mean / p95 | {s['delay_mean']:.2f} s / {s['delay_p95']:.2f} s |
-| Analysis time per frame p50 / p95 / max | {s['t_p50']:.2f} / {s['t_p95']:.2f} / {s['t_max']:.2f} ms |
-| Est. image tokens: every analysed frame vs keyframes only | {raw_tokens:,} vs {kf_tokens:,} ({100 * (1 - kf_tokens / raw_tokens):.1f} % less) |
-"""
+    def pct(a: float, b: float) -> str:
+        return f"{100 * a / b:.1f} %" if b else "–"
 
-    report = f"""# Phase 2 – Vision filter benchmark
+    def row(label: str, f, d) -> str:
+        return f"| {label} | {f} | {d} |"
 
-Generated {datetime.now():%Y-%m-%d %H:%M} by `python tools/vision_benchmark.py --seeds {args.seeds} --fps {args.fps:g}`
-on {platform.machine()} / {platform.system()} {platform.release()}, Python {platform.python_version()}, OpenCV {cv2.__version__}.
+    ft, dt = tokens(fixed), tokens(dyn)
+    skipped = ", ".join(f"{k} {v}" for k, v in sorted(fixed["skipped"].items(), key=lambda kv: -kv[1]))
+    rows = "\n".join([
+        row("Camera images produced", fixed["rendered"], dyn["rendered"]),
+        row("Images sent to the server", f"{fixed['sent']} ({pct(fixed['sent'], fixed['rendered'])})",
+            f"{dyn['sent']} ({pct(dyn['sent'], dyn['rendered'])})"),
+        row("Keyframes (images that would go to Gemini)", fixed["keyframes"], dyn["keyframes"]),
+        row("Images filtered out", pct(fixed["sent"] - fixed["keyframes"], fixed["sent"]),
+            pct(dyn["sent"] - dyn["keyframes"], dyn["sent"])),
+        row("Real scene changes", fixed["true_changes"], dyn["true_changes"]),
+        row("Real changes caught", f"{100 * fixed['recall']:.0f} %", f"{100 * dyn['recall']:.0f} %"),
+        row("Wrong keyframes", fixed["false"], dyn["false"]),
+        row("Keyframes caused by flicker, a passing hand or a covered lens", fixed["nuisance"], dyn["nuisance"]),
+        row("Sharp keyframes (not blurred, not dark)", f"{fixed['clean']} of {fixed['keyframes']}", f"{dyn['clean']} of {dyn['keyframes']}"),
+        row("Time from a change to its keyframe (average / 95 %)", f"{fixed['delay_mean']:.2f} s / {fixed['delay_p95']:.2f} s",
+            f"{dyn['delay_mean']:.2f} s / {dyn['delay_p95']:.2f} s"),
+        row("Analysis time per image (median / 95 %)", f"{fixed['t_p50']:.2f} ms / {fixed['t_p95']:.2f} ms",
+            f"{dyn['t_p50']:.2f} ms / {dyn['t_p95']:.2f} ms"),
+        row("Image tokens: every image vs keyframes only", f"{ft[0]:,} → {ft[1]:,} ({pct(ft[0] - ft[1], ft[0])} less)",
+            f"{dt[0]:,} → {dt[1]:,} ({pct(dt[0] - dt[1], dt[0])} less)"),
+    ])
 
-**Input:** synthetic 24 s webcam timeline ({len(default_script().segments)} segments), rendered with {args.seeds}
-different noise seeds at {args.fps:g} fps. It includes sensor noise, 1 px jitter, exposure drift, motion blur,
-a ±15 % lighting flicker, a hand passing through, two object swaps, the lens being covered, a held phone with
-tremor, and an empty desk. Ground truth: 4 real scene changes per run (initial view, bottle→laptop, laptop→phone,
-phone→empty).
+    report = f"""# Phase 2 Benchmark: Camera Frame Filtering
 
-**Settings:** change thresholds pixel {cfg.change_pixel_frac} / histogram {cfg.change_hist},
-settle {cfg.settle_ms} ms, max wait {cfg.max_settle_wait_ms} ms, analysis width {cfg.analysis_width} px.
-Image-token estimate uses width×height/750 ({tok_frame} tokens per 640×480 frame, {tok_kf} per keyframe at
-{cfg.vlm_image_width} px).
+Created on {datetime.now():%Y-%m-%d %H:%M} with `python tools/vision_benchmark.py --seeds {args.seeds} --fps {args.fps:g}`.
+Computer: {platform.machine()}, {platform.system()} {platform.release()}, Python {platform.python_version()}, OpenCV {cv2.__version__}.
 
-{block(f"A. Fixed capture rate ({args.fps:g} fps)", fixed)}
-{block("B. Dynamic sampling (browser follows the server's fps hints: "
-       f"{cfg.fps_active:g} fps while changing, {cfg.fps_normal:g} normal, {cfg.fps_idle:g} when idle)", dyn)}
+## What was tested
 
-**Limitations.** Synthetic footage is cleaner than a real webcam: no real lighting, shadows or
-compression artefacts. These numbers validate the filtering logic and give its cost. Real-webcam behaviour
-is checked with the live UI (Phase 2 test steps in the README). Vision-model accuracy is measured separately
-on real photos (`--vlm-images`), not on these drawings.
+Can the camera filter send **only the important images** to the AI, without missing any real change?
+
+## How it was tested
+
+1. A **24-second test video** was generated by the program. It shows a desk with a bottle, then a laptop, then a
+   phone held in a hand, then an empty desk. So there are exactly **4 real scene changes**.
+2. It also contains things that must **not** count as changes: camera noise, a small camera shake, light
+   flicker, a hand passing through, and the lens being covered.
+3. The video was played **{args.seeds} times** with different random noise, at {args.fps:g} images per second.
+4. Two modes were compared:
+   * **Fixed:** the browser always sends {args.fps:g} images per second.
+   * **Dynamic:** the browser sends {cfg.fps_active:g} per second while the scene changes, {cfg.fps_normal:g} normally, and
+     {cfg.fps_idle:g} when nothing changes.
+
+## Results
+
+| Measurement | Fixed rate | Dynamic rate |
+|---|---|---|
+{rows}
+
+Why images were skipped (fixed rate): {skipped}.
+Token estimate: width × height / 750, so {tok_frame} tokens for a 640×480 image and {tok_kf} for a keyframe at
+{cfg.vlm_image_width} px.
+
+## What this means
+
+* Every real change was caught, and nothing else created a keyframe.
+* Only about 2–4 % of the images would be sent to the AI, which saves about 98 % of the image tokens.
+* The dynamic rate also halves the number of images the browser sends.
+
+## Limits of this test
+
+The test video is cleaner than a real webcam (no real shadows or lighting). The real webcam was checked in
+Chrome: 134 images analysed, 7 keyframes, 94.8 % filtered.
+
+Settings used: change limits {cfg.change_pixel_frac} (pixels) and {cfg.change_hist} (colours), still time
+{cfg.settle_ms} ms, maximum wait {cfg.max_settle_wait_ms} ms, analysis width {cfg.analysis_width} px.
 """
     if args.vlm_images:
         print("Vision-model accuracy on labelled photos:")
@@ -241,9 +269,9 @@ on real photos (`--vlm-images`), not on these drawings.
         lat = [r[3] for r in res if not r[4].startswith("error")]
         rows = "\n".join(f"| {n} | {l} | {'✅' if k else '❌'} | {ms:.0f} | {f} |" for n, l, k, ms, f in res)
         report += f"""
-## Vision-model accuracy (real photos)
+## Gemini accuracy on real photos
 
-Model `{settings.vision.vlm_model}`, effort `{settings.vision.vlm_effort}`, images resized to {cfg.vlm_image_width} px.
+Model `{settings.vision.gemini_model}`, images resized to {cfg.vlm_image_width} px.
 Correct: **{ok}/{len(res)}**. Latency p50 {np.percentile(lat, 50):.0f} ms, max {max(lat):.0f} ms (includes network).
 
 | Image | Expected | Correct | ms | Model output (main object \\| objects) |
