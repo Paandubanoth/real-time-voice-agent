@@ -124,7 +124,7 @@ backend/
   vision/                            camera filter, Gemini descriptions, visual memory (Phase 2)
   intelligence/                      speech-to-text, Gemini answers, voice, chat memory (Phase 3)
   evaluation/                        timing and benchmark helpers
-tests/                               58 automatic tests
+tests/                               60 automatic tests
 tools/                               benchmark scripts
 reports/                             benchmark results and architecture diagrams
 ```

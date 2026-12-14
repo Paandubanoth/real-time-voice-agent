@@ -109,7 +109,7 @@ Use `.venv/bin/python` on macOS/Linux, or `.venv\Scripts\python` on Windows.
 
 | What | Command |
 |---|---|
-| Run all automatic tests (58 tests, about 40 s, no API calls) | `.venv/bin/python -m pytest -q` |
+| Run all automatic tests (60 tests, about 40 s, no API calls) | `.venv/bin/python -m pytest -q` |
 | Camera filter benchmark | `.venv/bin/python tools/vision_benchmark.py` |
 | Answer speed benchmark (app must be running) | `.venv/bin/python tools/turn_benchmark.py` |
 | Interruption benchmark (app must be running) | `.venv/bin/python tools/bargein_benchmark.py` |

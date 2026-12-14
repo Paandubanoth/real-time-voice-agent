@@ -130,7 +130,7 @@ More detailed diagrams are in [reports/architecture.md](reports/architecture.md)
 | Google Gemini | Phases 2 and 3 | Describes images and writes the answers |
 | sherpa-onnx (Zipformer, Parakeet) | Phase 3 | Speech-to-text on the user's computer |
 | Piper | Phase 3 | Text-to-speech on the user's computer |
-| pytest | Testing | Runs the 58 automatic tests |
+| pytest | Testing | Runs the 60 automatic tests |
 
 **Why some tools run on the computer and not in the cloud:**
 
@@ -453,7 +453,7 @@ More detailed diagrams are in [reports/architecture.md](reports/architecture.md)
 
 ### 6.6 How it was tested
 
-1. 20 automatic tests check the text cutting, the early start, the same-words check, the memory, the real speech
+1. 22 automatic tests check the text cutting, the early start, the same-words check, the memory, the real speech
    models and a full connection. They use a fake AI, so they cost nothing.
 2. A test program asked **25 spoken questions** in real time and measured every step.
 3. The app was used in Chrome and every answer's timing was saved.
@@ -587,11 +587,11 @@ interrupted, and answers that question again in one sentence.
 
 ## 8. Testing
 
-### 8.1 Automatic tests (58 in total)
+### 8.1 Automatic tests (60 in total)
 
 1. `tests/test_phase1.py`: 14 tests for streaming and speech detection.
 2. `tests/test_phase2.py`: 15 tests for the camera filter and visual memory.
-3. `tests/test_phase3.py`: 20 tests for speech-to-text, answers and voice.
+3. `tests/test_phase3.py`: 22 tests for speech-to-text, answers and voice.
 4. `tests/test_phase4.py`: 9 tests for interruptions.
 
 The tests use a fake AI, so they are free and never call Gemini. Run them with `.venv/bin/python -m pytest -q`.
