@@ -13,3 +13,6 @@ reports/.bench_audio/
 
 # created by a VS Code extension, not part of this project
 .github/modernize/
+
+# submission report with personal details (submitted separately, not part of the repo)
+reports/Project_Report.pdf
